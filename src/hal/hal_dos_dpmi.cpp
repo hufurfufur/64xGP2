@@ -337,25 +337,28 @@ void HALDosDpmi::HandleInt21(gp2::recomp::X86CPUState& cpu) {
             cpu.seg_base[0] = 0;
             cpu.ebx() = dta_addr_;
             break;
-        case 0x2A: { // Get date
+        case 0x2A: { // Get date (DOS/4GW returns zero-extended 32-bit ECX/EDX)
             std::time_t now = std::time(nullptr);
             std::tm* tm_info = std::localtime(&now);
             if (tm_info) {
-                cpu.set_reg16(1, static_cast<uint16_t>(tm_info->tm_year + 1900));
-                cpu.set_reg8(6, static_cast<uint8_t>(tm_info->tm_mon + 1)); // DH
-                cpu.set_reg8(2, static_cast<uint8_t>(tm_info->tm_mday));    // DL
+                uint32_t year = static_cast<uint32_t>(std::clamp(tm_info->tm_year + 1900, 1980, 2099));
+                uint32_t mon = static_cast<uint32_t>(tm_info->tm_mon + 1);
+                uint32_t day = static_cast<uint32_t>(tm_info->tm_mday);
+                cpu.ecx() = year;
+                cpu.edx() = (mon << 8) | day;
                 cpu.set_reg8(0, static_cast<uint8_t>(tm_info->tm_wday));
             }
             break;
         }
-        case 0x2C: { // Get time
+        case 0x2C: { // Get time (DOS/4GW returns zero-extended 32-bit ECX/EDX)
             std::time_t now = std::time(nullptr);
             std::tm* tm_info = std::localtime(&now);
             if (tm_info) {
-                cpu.set_reg8(5, static_cast<uint8_t>(tm_info->tm_hour)); // CH
-                cpu.set_reg8(1, static_cast<uint8_t>(tm_info->tm_min));  // CL
-                cpu.set_reg8(6, static_cast<uint8_t>(tm_info->tm_sec));  // DH
-                cpu.set_reg8(2, 0);
+                uint32_t hour = static_cast<uint32_t>(tm_info->tm_hour);
+                uint32_t min = static_cast<uint32_t>(tm_info->tm_min);
+                uint32_t sec = static_cast<uint32_t>(tm_info->tm_sec);
+                cpu.ecx() = (hour << 8) | min;
+                cpu.edx() = (sec << 8);
             }
             break;
         }
