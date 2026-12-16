@@ -1,0 +1,199 @@
+#include "engine/gp2_engine.h"
+
+#include <SDL.h>
+#include <atomic>
+#include <cstdlib>
+#include <string>
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <jni.h>
+#define GP2_LOG(...) __android_log_print(ANDROID_LOG_INFO, "GP2Recomp", __VA_ARGS__)
+#else
+#include <cstdio>
+#define GP2_LOG(...) do { std::printf(__VA_ARGS__); std::printf("\n"); } while (0)
+#endif
+
+namespace {
+
+std::atomic<float> g_touch_steer{0.0f};
+std::atomic<bool> g_touch_throttle{false};
+std::atomic<bool> g_touch_brake{false};
+std::atomic<bool> g_touch_gear_up{false};
+std::atomic<bool> g_touch_gear_down{false};
+gp2::engine::GP2Engine* g_engine_ptr = nullptr;
+std::string g_jni_byoa_path;
+
+uint8_t SdlKeyToDosScancode(SDL_Keycode key, uint8_t& out_ascii) {
+    out_ascii = 0;
+    switch (key) {
+        case SDLK_ESCAPE: out_ascii = 27; return 0x01;
+        case SDLK_RETURN: out_ascii = 13; return 0x1C;
+        case SDLK_SPACE:  out_ascii = ' '; return 0x39;
+        case SDLK_UP:     return 0x48;
+        case SDLK_DOWN:   return 0x50;
+        case SDLK_LEFT:   return 0x4B;
+        case SDLK_RIGHT:  return 0x4D;
+        case SDLK_a:      out_ascii = 'a'; return 0x1E;
+        case SDLK_z:      out_ascii = 'z'; return 0x2C;
+        case SDLK_y:      out_ascii = 'y'; return 0x15;
+        case SDLK_n:      out_ascii = 'n'; return 0x31;
+        default:
+            if (key >= SDLK_a && key <= SDLK_z) {
+                out_ascii = static_cast<uint8_t>('a' + (key - SDLK_a));
+                return 0x1E;
+            }
+            if (key >= SDLK_0 && key <= SDLK_9) {
+                out_ascii = static_cast<uint8_t>('0' + (key - SDLK_0));
+                return 0x02;
+            }
+            return 0;
+    }
+}
+
+} // namespace
+
+#ifdef __ANDROID__
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeSetByoaPath(JNIEnv* env, jobject /*thiz*/, jstring jpath) {
+    if (!jpath) return;
+    const char* cstr = env->GetStringUTFChars(jpath, nullptr);
+    if (cstr) {
+        g_jni_byoa_path = cstr;
+        env->ReleaseStringUTFChars(jpath, cstr);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeSetTouchControls(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                                 jfloat steer, jboolean throttle,
+                                                                 jboolean brake, jboolean gear_up,
+                                                                 jboolean gear_down) {
+    g_touch_steer.store(steer);
+    g_touch_throttle.store(throttle == JNI_TRUE);
+    g_touch_brake.store(brake == JNI_TRUE);
+    g_touch_gear_up.store(gear_up == JNI_TRUE);
+    g_touch_gear_down.store(gear_down == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeSendKey(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                        jint ascii, jint scancode) {
+    if (g_engine_ptr) {
+        g_engine_ptr->hal().PushKey(static_cast<uint8_t>(ascii), static_cast<uint8_t>(scancode));
+    }
+}
+
+} // extern "C"
+#endif
+
+int main(int argc, char* argv[]) {
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
+        GP2_LOG("SDL_Init failed: %s", SDL_GetError());
+        return 1;
+    }
+
+    gp2::engine::EngineConfig cfg;
+    cfg.byoa_dir = g_jni_byoa_path;
+    if (cfg.byoa_dir.empty() && argc > 1 && argv[1]) {
+        cfg.byoa_dir = argv[1];
+    }
+    if (cfg.byoa_dir.empty()) {
+        if (const char* env_dir = std::getenv("GP2_BYOA_DIR")) {
+            cfg.byoa_dir = env_dir;
+        }
+    }
+#ifdef __ANDROID__
+    if (const char* internal = SDL_AndroidGetInternalStoragePath()) {
+        if (cfg.byoa_dir.empty()) {
+            cfg.byoa_dir = std::string(internal) + "/byoa_assets";
+        }
+        cfg.save_dir = std::string(internal) + "/byoa_saves";
+    }
+#endif
+    if (cfg.byoa_dir.empty()) {
+        cfg.byoa_dir = ".";
+    }
+    if (cfg.save_dir.empty()) {
+        cfg.save_dir = cfg.byoa_dir;
+    }
+
+    SDL_Window* window = SDL_CreateWindow("Grand Prix 2 (BYOA Static Recomp ARM64)",
+                                          SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                          1280, 720,
+                                          SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!window) {
+        GP2_LOG("SDL_CreateWindow failed: %s", SDL_GetError());
+        SDL_Quit();
+        return 2;
+    }
+
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!renderer) {
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    }
+
+    gp2::engine::GP2Engine engine;
+    std::string boot_err;
+    if (!engine.Boot(cfg, renderer, boot_err)) {
+        GP2_LOG("Engine boot failed: %s", boot_err.c_str());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Grand Prix 2 - BYOA Error",
+                                 boot_err.c_str(), window);
+        if (renderer) SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 3;
+    }
+
+    g_engine_ptr = &engine;
+    GP2_LOG("Booted BYOA image: entry=0x%08X objects=%zu fixups=%u",
+            engine.image().entry_linear_eip,
+            engine.image().objects.size(),
+            engine.image().fixups.total_sites);
+
+    bool running = true;
+    while (running && engine.is_running()) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                running = false;
+            } else if (ev.type == SDL_KEYDOWN) {
+                uint8_t ascii = 0;
+                uint8_t sc = SdlKeyToDosScancode(ev.key.keysym.sym, ascii);
+                if (sc != 0 || ascii != 0) {
+                    engine.hal().PushKey(ascii, sc);
+                }
+            } else if (ev.type == SDL_MOUSEMOTION) {
+                int w = 1280, h = 720;
+                SDL_GetWindowSize(window, &w, &h);
+                engine.hal().touch_state().mouse_x = (ev.motion.x * 640) / (w > 0 ? w : 1);
+                engine.hal().touch_state().mouse_y = (ev.motion.y * 480) / (h > 0 ? h : 1);
+            } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
+                uint16_t mask = (ev.button.button == SDL_BUTTON_LEFT) ? 1u : 2u;
+                if (ev.type == SDL_MOUSEBUTTONDOWN) engine.hal().touch_state().mouse_buttons |= mask;
+                else engine.hal().touch_state().mouse_buttons &= ~mask;
+            }
+        }
+
+        engine.hal().touch_state().steer = g_touch_steer.load();
+        engine.hal().touch_state().throttle = g_touch_throttle.load();
+        engine.hal().touch_state().brake = g_touch_brake.load();
+        engine.hal().touch_state().gear_up = g_touch_gear_up.load();
+        engine.hal().touch_state().gear_down = g_touch_gear_down.load();
+
+        int win_w = 1280, win_h = 720;
+        SDL_GetRendererOutputSize(renderer, &win_w, &win_h);
+        if (!engine.StepFrame(renderer, win_w, win_h)) {
+            running = false;
+        }
+    }
+
+    g_engine_ptr = nullptr;
+    engine.Shutdown();
+    if (renderer) SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 0;
+}

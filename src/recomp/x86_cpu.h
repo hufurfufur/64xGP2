@@ -1,0 +1,140 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace gp2::hal {
+class HALInterface;
+}
+
+namespace gp2::recomp {
+
+enum EFlagsBits : uint32_t {
+    FLAG_CF = 1u << 0,
+    FLAG_PF = 1u << 2,
+    FLAG_AF = 1u << 4,
+    FLAG_ZF = 1u << 6,
+    FLAG_SF = 1u << 7,
+    FLAG_DF = 1u << 10,
+    FLAG_OF = 1u << 11,
+};
+
+struct X86CPUState {
+    // General-purpose registers in x86 encoding order: EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI
+    uint32_t regs[8]{};
+    uint32_t eip = 0;
+    uint32_t eflags = 0x00000202u;
+
+    // Segment registers (ES, CS, SS, DS, FS, GS)
+    uint16_t seg[6]{};
+    uint32_t seg_base[6]{}; // Support DPMI non-zero bases (e.g., 0xA0000 selector)
+
+    // x87 FPU stack
+    double fpu_st[8]{};
+    int fpu_top = 0;
+    uint16_t fpu_cw = 0x037Fu;
+    uint16_t fpu_sw = 0;
+
+    // Flat guest memory + VESA LFB mapping
+    uint8_t* mem = nullptr;
+    uint32_t mem_size = 0;
+
+    // Optional VESA linear framebuffer alias (guest addr >= vesa_lfb_base)
+    uint32_t vesa_lfb_base = 0xE0000000u;
+    uint8_t* vesa_lfb_ptr = nullptr;
+    uint32_t vesa_lfb_size = 0;
+
+    bool halted = false;
+    int exit_code = 0;
+    uint64_t cycle_count = 0;
+
+    gp2::hal::HALInterface* hal = nullptr;
+
+    // Named register helpers
+    uint32_t& eax() { return regs[0]; }
+    uint32_t& ecx() { return regs[1]; }
+    uint32_t& edx() { return regs[2]; }
+    uint32_t& ebx() { return regs[3]; }
+    uint32_t& esp() { return regs[4]; }
+    uint32_t& ebp() { return regs[5]; }
+    uint32_t& esi() { return regs[6]; }
+    uint32_t& edi() { return regs[7]; }
+
+    uint16_t reg16(int idx) const { return static_cast<uint16_t>(regs[idx] & 0xFFFFu); }
+    void set_reg16(int idx, uint16_t v) { regs[idx] = (regs[idx] & 0xFFFF0000u) | v; }
+
+    uint8_t reg8(int idx) const {
+        if (idx < 4) return static_cast<uint8_t>(regs[idx] & 0xFFu);
+        return static_cast<uint8_t>((regs[idx - 4] >> 8) & 0xFFu);
+    }
+    void set_reg8(int idx, uint8_t v) {
+        if (idx < 4) {
+            regs[idx] = (regs[idx] & 0xFFFFFF00u) | v;
+        } else {
+            int r = idx - 4;
+            regs[r] = (regs[r] & 0xFFFF00FFu) | (static_cast<uint32_t>(v) << 8);
+        }
+    }
+
+    bool cf() const { return (eflags & FLAG_CF) != 0; }
+    bool pf() const { return (eflags & FLAG_PF) != 0; }
+    bool af() const { return (eflags & FLAG_AF) != 0; }
+    bool zf() const { return (eflags & FLAG_ZF) != 0; }
+    bool sf() const { return (eflags & FLAG_SF) != 0; }
+    bool df() const { return (eflags & FLAG_DF) != 0; }
+    bool of() const { return (eflags & FLAG_OF) != 0; }
+
+    void set_flag(uint32_t bit, bool v) {
+        if (v) eflags |= bit;
+        else eflags &= ~bit;
+    }
+
+    uint8_t read8(uint32_t addr) const {
+        if (vesa_lfb_ptr && addr >= vesa_lfb_base && addr - vesa_lfb_base < vesa_lfb_size) {
+            return vesa_lfb_ptr[addr - vesa_lfb_base];
+        }
+        if (addr < mem_size) return mem[addr];
+        return 0;
+    }
+    uint16_t read16(uint32_t addr) const {
+        return static_cast<uint16_t>(read8(addr)) | (static_cast<uint16_t>(read8(addr + 1)) << 8);
+    }
+    uint32_t read32(uint32_t addr) const {
+        if (addr + 4 <= mem_size) {
+            uint32_t v;
+            std::memcpy(&v, &mem[addr], 4);
+            return v;
+        }
+        return static_cast<uint32_t>(read16(addr)) | (static_cast<uint32_t>(read16(addr + 2)) << 16);
+    }
+
+    void write8(uint32_t addr, uint8_t v);
+    void write16(uint32_t addr, uint16_t v);
+    void write32(uint32_t addr, uint32_t v);
+
+    void push32(uint32_t v) {
+        regs[4] -= 4;
+        write32(regs[4], v);
+    }
+    uint32_t pop32() {
+        uint32_t v = read32(regs[4]);
+        regs[4] += 4;
+        return v;
+    }
+
+    // FPU stack helpers
+    double& st(int i) { return fpu_st[(fpu_top + i) & 7]; }
+    void fpu_push(double v) {
+        fpu_top = (fpu_top - 1) & 7;
+        fpu_st[fpu_top] = v;
+    }
+    double fpu_pop() {
+        double v = fpu_st[fpu_top];
+        fpu_top = (fpu_top + 1) & 7;
+        return v;
+    }
+};
+
+} // namespace gp2::recomp

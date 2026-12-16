@@ -1,0 +1,87 @@
+#pragma once
+
+#include <SDL.h>
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace gp2::hal {
+
+enum class VideoModeKind {
+    Text03h,
+    VgaMode12h, // 640x480 16-color 4-plane planar
+    VgaMode13h, // 320x200 256-color linear/ModeX
+    Vesa640x480, // VBE 0x101 (640x480x8 linear/banked)
+    Vesa800x600, // VBE 0x103 (800x600x8 linear/banked)
+};
+
+class HALVideo {
+public:
+    bool Initialize(SDL_Renderer* renderer);
+    void Shutdown();
+
+    void SetMode(uint16_t bios_or_vesa_mode);
+    uint16_t current_mode() const { return current_mode_; }
+    VideoModeKind mode_kind() const { return mode_kind_; }
+
+    int width() const { return width_; }
+    int height() const { return height_; }
+
+    // VESA linear framebuffer backing store (mapped at 0xE0000000)
+    uint8_t* vesa_lfb_ptr() { return vesa_lfb_.data(); }
+    uint32_t vesa_lfb_size() const { return static_cast<uint32_t>(vesa_lfb_.size()); }
+
+    void SetVesaBank(uint16_t bank);
+    void SetDisplayStart(uint16_t x, uint16_t y);
+
+    // VGA memory & port I/O
+    void WriteVgaMemory(uint32_t guest_addr, const uint8_t* guest_mem, uint32_t size);
+    void WriteLfbMemory(uint32_t offset, uint32_t size);
+
+    void OutPort(uint16_t port, uint8_t val);
+    uint8_t InPort(uint16_t port);
+
+    // Converts active VGA/VESA buffer + DAC palette into RGBA8888 and uploads to SDL_Texture
+    void Present(SDL_Renderer* renderer, int dst_w, int dst_h);
+
+private:
+    void RebuildTexture(SDL_Renderer* renderer, int w, int h);
+    void InitDefaultPalette();
+
+    SDL_Texture* texture_ = nullptr;
+    uint16_t current_mode_ = 0x03;
+    VideoModeKind mode_kind_ = VideoModeKind::Text03h;
+    int width_ = 640;
+    int height_ = 480;
+    uint16_t vesa_bank_ = 0;
+    uint16_t pan_x_ = 0;
+    uint16_t pan_y_ = 0;
+    bool dirty_ = true;
+
+    // VGA registers
+    uint8_t seq_index_ = 0;
+    uint8_t seq_regs_[8]{};
+    uint8_t gc_index_ = 0;
+    uint8_t gc_regs_[16]{};
+    uint8_t crtc_index_ = 0;
+    uint8_t crtc_regs_[32]{};
+
+    // VGA DAC palette (256 x RGB 8-bit)
+    uint8_t dac_write_idx_ = 0;
+    uint8_t dac_write_comp_ = 0;
+    uint8_t dac_read_idx_ = 0;
+    uint8_t dac_read_comp_ = 0;
+    std::array<uint32_t, 256> palette_rgba_{};
+    std::array<uint8_t, 256 * 3> dac_raw_6bit_{};
+
+    // Mode 12h 4 bitplanes (64 KB per plane)
+    std::array<std::vector<uint8_t>, 4> planes_;
+    // VESA 8-bit linear framebuffer (up to 2 MB)
+    std::vector<uint8_t> vesa_lfb_;
+    // Indexed 8-bit staging & RGBA8888 texture buffer
+    std::vector<uint8_t> indexed_fb_;
+    std::vector<uint32_t> rgba_fb_;
+    uint32_t vtrace_counter_ = 0;
+};
+
+} // namespace gp2::hal

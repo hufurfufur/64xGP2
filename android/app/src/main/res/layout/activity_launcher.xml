@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#11161D"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/byoa_title"
+        android:textColor="#F0F4F8"
+        android:textSize="22sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:text="@string/byoa_desc"
+        android:textColor="#B0BEC5"
+        android:textSize="14sp" />
+
+    <Button
+        android:id="@+id/btnSelectFolder"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:backgroundTint="#1E88E5"
+        android:padding="14dp"
+        android:text="@string/btn_select_folder"
+        android:textColor="#FFFFFF" />
+
+    <TextView
+        android:id="@+id/txtStatus"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="16dp"
+        android:layout_weight="1"
+        android:background="#1A222D"
+        android:fontFamily="monospace"
+        android:padding="12dp"
+        android:text="Waiting for Grand Prix 2 folder selection..."
+        android:textColor="#CFD8DC"
+        android:textSize="13sp" />
+
+    <Button
+        android:id="@+id/btnLaunchGame"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:backgroundTint="#2E7D32"
+        android:enabled="false"
+        android:padding="16dp"
+        android:text="@string/btn_launch_game"
+        android:textColor="#FFFFFF" />
+</LinearLayout>

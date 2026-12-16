@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GP2 Recomp (ARM64)</string>
+    <string name="byoa_title">Grand Prix 2 — Bring Your Own Assets (BYOA)</string>
+    <string name="byoa_desc">This native ARM64 port contains zero copyrighted game assets. Select the folder on your device containing your original MS-DOS Grand Prix 2 files (GP2.EXE, CIRCUITS, GAMEJAMS, SOUND, BITMAPS).</string>
+    <string name="btn_select_folder">Select Grand Prix 2 Folder (SAF)</string>
+    <string name="btn_launch_game">Launch Grand Prix 2</string>
+</resources>
