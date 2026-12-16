@@ -5,6 +5,12 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define GP2_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define GP2_ALWAYS_INLINE inline
+#endif
+
 namespace gp2::hal {
 class HALInterface;
 }
@@ -93,14 +99,14 @@ struct X86CPUState {
         else eflags &= ~bit;
     }
 
-    inline uint8_t read8(uint32_t addr) const {
+    GP2_ALWAYS_INLINE uint8_t read8(uint32_t addr) const {
         if (__builtin_expect(addr < mem_size, 1)) return mem[addr];
         if (vesa_lfb_ptr && addr >= vesa_lfb_base && addr - vesa_lfb_base < vesa_lfb_size) {
             return vesa_lfb_ptr[addr - vesa_lfb_base];
         }
         return 0;
     }
-    inline uint16_t read16(uint32_t addr) const {
+    GP2_ALWAYS_INLINE uint16_t read16(uint32_t addr) const {
         if (__builtin_expect(addr + 2 <= mem_size, 1)) {
             uint16_t v;
             std::memcpy(&v, &mem[addr], 2);
@@ -108,7 +114,7 @@ struct X86CPUState {
         }
         return static_cast<uint16_t>(read8(addr)) | (static_cast<uint16_t>(read8(addr + 1)) << 8);
     }
-    inline uint32_t read32(uint32_t addr) const {
+    GP2_ALWAYS_INLINE uint32_t read32(uint32_t addr) const {
         if (__builtin_expect(addr + 4 <= mem_size, 1)) {
             uint32_t v;
             std::memcpy(&v, &mem[addr], 4);
@@ -117,7 +123,7 @@ struct X86CPUState {
         return static_cast<uint32_t>(read16(addr)) | (static_cast<uint32_t>(read16(addr + 2)) << 16);
     }
 
-    inline void write8(uint32_t addr, uint8_t v) {
+    GP2_ALWAYS_INLINE void write8(uint32_t addr, uint8_t v) {
         if (__builtin_expect(addr < mem_size, 1)) {
             mem[addr] = v;
             if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
@@ -127,7 +133,7 @@ struct X86CPUState {
         }
         WriteLfb8(addr, v);
     }
-    inline void write16(uint32_t addr, uint16_t v) {
+    GP2_ALWAYS_INLINE void write16(uint32_t addr, uint16_t v) {
         if (__builtin_expect(addr + 2 <= mem_size, 1)) {
             std::memcpy(&mem[addr], &v, 2);
             if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
@@ -138,7 +144,7 @@ struct X86CPUState {
         WriteLfb8(addr, static_cast<uint8_t>(v & 0xFFu));
         WriteLfb8(addr + 1, static_cast<uint8_t>((v >> 8) & 0xFFu));
     }
-    inline void write32(uint32_t addr, uint32_t v) {
+    GP2_ALWAYS_INLINE void write32(uint32_t addr, uint32_t v) {
         if (__builtin_expect(addr + 4 <= mem_size, 1)) {
             std::memcpy(&mem[addr], &v, 4);
             if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
@@ -153,20 +159,20 @@ struct X86CPUState {
     void WriteLfb8(uint32_t addr, uint8_t v);
     void WriteLfb32(uint32_t addr, uint32_t v);
 
-    void push16(uint16_t v) {
+    GP2_ALWAYS_INLINE void push16(uint16_t v) {
         regs[4] -= 2;
         write16(regs[4], v);
     }
-    uint16_t pop16() {
+    GP2_ALWAYS_INLINE uint16_t pop16() {
         uint16_t v = read16(regs[4]);
         regs[4] += 2;
         return v;
     }
-    void push32(uint32_t v) {
+    GP2_ALWAYS_INLINE void push32(uint32_t v) {
         regs[4] -= 4;
         write32(regs[4], v);
     }
-    uint32_t pop32() {
+    GP2_ALWAYS_INLINE uint32_t pop32() {
         uint32_t v = read32(regs[4]);
         regs[4] += 4;
         return v;

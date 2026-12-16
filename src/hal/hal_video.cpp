@@ -58,7 +58,11 @@ void HALVideo::RebuildTexture(SDL_Renderer* renderer, int w, int h) {
         SDL_DestroyTexture(texture_);
         texture_ = nullptr;
     }
+    SDL_SetHint("SDL_RENDER_SCALE_QUALITY", "0");
     texture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (texture_) {
+        SDL_SetTextureScaleMode(texture_, SDL_ScaleModeNearest);
+    }
     const size_t px_count = static_cast<size_t>(w) * static_cast<size_t>(h);
     if (indexed_fb_.size() != px_count) {
         indexed_fb_.assign(px_count, 0);
@@ -311,7 +315,7 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
     }
 
     if (texture_) {
-        // Aspect-ratio-preserving letterbox inside Android screen
+        // Aspect-ratio-preserving 4:3 letterbox inside Android screen (exact match with MapWindowToGameCoords)
         float src_aspect = 4.0f / 3.0f; // Classic CRT 4:3 aspect for GP2
         float dst_aspect = (dst_h > 0) ? (static_cast<float>(dst_w) / static_cast<float>(dst_h)) : src_aspect;
         SDL_Rect dst_rect{0, 0, dst_w, dst_h};
@@ -321,6 +325,24 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
         } else {
             dst_rect.h = static_cast<int>(dst_w / src_aspect);
             dst_rect.y = (dst_h - dst_rect.h) / 2;
+        }
+        // For 320x200 VGA Mode 13h in 3D race, snap to crisp integer pixel multiples when within CRT 4:3 bounds
+        // (e.g. 4x5 = 1280x1000 on 2400x1080 Realme C55 — razor-sharp uniform pixels, zero shimmer).
+        // Menu modes (640x480 VESA) keep the exact 4:3 rect for 1:1 touch-mouse alignment.
+        if (mode_kind_ == VideoModeKind::VgaMode13h && width_ == 320 && height_ == 200) {
+            const int sx = dst_rect.w / 320;
+            const int sy = dst_rect.h / 200;
+            if (sx >= 1 && sy >= 1) {
+                const int iw = sx * 320;
+                const int ih = sy * 200;
+                const float int_aspect = static_cast<float>(iw) / static_cast<float>(ih);
+                if (int_aspect >= 1.20f && int_aspect <= 1.45f) {
+                    dst_rect.w = iw;
+                    dst_rect.h = ih;
+                    dst_rect.x = (dst_w - iw) / 2;
+                    dst_rect.y = (dst_h - ih) / 2;
+                }
+            }
         }
         SDL_RenderCopy(renderer, texture_, nullptr, &dst_rect);
     }

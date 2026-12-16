@@ -138,7 +138,8 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeIsInRaceMode(JNIEnv* /*env*/, jo
 #endif
 
 int main(int argc, char* argv[]) {
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    // Crisp nearest-neighbor scaling (eliminates blurry bilinear filtering on 320x200 VGA)
+    SDL_SetHint("SDL_RENDER_SCALE_QUALITY", "0");
 #ifdef __ANDROID__
     // Handle raw normalized SDL_FINGER* coordinates directly (immune to Android status bar & DPI)
     // Disable SDL2 synthetic mouse events from touch so touch & mouse paths never collide.
@@ -240,16 +241,8 @@ int main(int argc, char* argv[]) {
                 engine.hal().touch_state().mouse_y = gy;
                 if (ev.type == SDL_FINGERDOWN) {
                     engine.hal().touch_state().mouse_buttons |= 1u;
-                    // In 3D garage / pit stop menus (which are keyboard-driven), tapping the
-                    // center menu box directly confirms "Leave the pits" / selected pit item.
-                    if (engine.is_in_race_mode() && gx >= 160 && gx <= 480 && gy >= 140 && gy <= 360) {
-                        engine.hal().SetKeyState(13, 0x1C, true);
-                    }
                 } else if (ev.type == SDL_FINGERUP) {
                     engine.hal().touch_state().mouse_buttons &= ~1u;
-                    if (engine.is_in_race_mode()) {
-                        engine.hal().SetKeyState(13, 0x1C, false);
-                    }
                 }
             } else if (ev.type == SDL_MOUSEMOTION) {
                 int w = 1920, h = 1080;

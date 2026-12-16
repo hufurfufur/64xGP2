@@ -22,6 +22,7 @@ class GP2SDLActivity : SDLActivity() {
 
     companion object {
         const val EXTRA_BYOA_PATH = "byoa_path"
+        private const val MIN_KEY_HOLD_MS = 115L
     }
 
     private var steerLeft = false
@@ -113,6 +114,7 @@ class GP2SDLActivity : SDLActivity() {
 
     override fun onPause() {
         uiHandler.removeCallbacks(modePollRunnable)
+        clearDrivingControls()
         super.onPause()
     }
 
@@ -168,36 +170,97 @@ class GP2SDLActivity : SDLActivity() {
         nativeSetTouchControls(steer, throttle, brake, gearUp, gearDown)
     }
 
-    private fun makeBtnBg(pressed: Boolean): GradientDrawable {
+    private fun makeBtnBg(pressed: Boolean, accentColor: Int? = null): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(10).toFloat()
             setColor(
-                if (pressed) Color.argb(185, 30, 136, 229)
-                else Color.argb(110, 22, 30, 44)
+                when {
+                    pressed -> Color.argb(200, 30, 136, 229)
+                    accentColor != null -> accentColor
+                    else -> Color.argb(120, 22, 30, 44)
+                }
             )
-            setStroke(dp(1), Color.argb(140, 190, 210, 235))
+            setStroke(dp(1), Color.argb(160, 195, 215, 240))
         }
     }
 
-    private fun makeOverlayBtn(label: String, onHold: (Boolean) -> Unit): Button {
+    // Continuous-hold button for driving pedals/steering (consumes ACTION_MOVE so multi-touch never leaks to SDL)
+    private fun makeOverlayBtn(
+        label: String,
+        textSp: Float = 13f,
+        accentColor: Int? = null,
+        onHold: (Boolean) -> Unit
+    ): Button {
         return Button(this).apply {
             text = label
-            textSize = 13f
+            textSize = textSp
             isAllCaps = false
             setPadding(dp(4), dp(2), dp(4), dp(2))
             setTextColor(Color.WHITE)
-            background = makeBtnBg(false)
+            background = makeBtnBg(false, accentColor)
             setOnTouchListener { v, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        v.background = makeBtnBg(true)
+                        v.background = makeBtnBg(true, accentColor)
                         onHold(true)
                         true
                     }
+                    MotionEvent.ACTION_MOVE -> true
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.background = makeBtnBg(false)
+                        v.background = makeBtnBg(false, accentColor)
                         onHold(false)
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    // Menu/Pit key button enforcing >= 115ms hold (matching C++ HALDosDpmi minimum hold so GP2's ~16Hz poll
+    // never drops quick taps on D-Pad, ENTER, or BACK/ESC)
+    private fun makeTimedKeyBtn(
+        label: String,
+        ascii: Int,
+        scancode: Int,
+        textSp: Float = 14f,
+        accentColor: Int? = null
+    ): Button {
+        var pressTimestampMs = 0L
+        var pendingRelease: Runnable? = null
+        return Button(this).apply {
+            text = label
+            textSize = textSp
+            isAllCaps = false
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setTextColor(Color.WHITE)
+            background = makeBtnBg(false, accentColor)
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        pendingRelease?.let { uiHandler.removeCallbacks(it) }
+                        pendingRelease = null
+                        pressTimestampMs = android.os.SystemClock.uptimeMillis()
+                        v.background = makeBtnBg(true, accentColor)
+                        nativeSetKeyState(ascii, scancode, true)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> true
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val elapsed = android.os.SystemClock.uptimeMillis() - pressTimestampMs
+                        val delay = (MIN_KEY_HOLD_MS - elapsed).coerceAtLeast(0L)
+                        val rel = Runnable {
+                            v.background = makeBtnBg(false, accentColor)
+                            nativeSetKeyState(0, scancode, false)
+                            pendingRelease = null
+                        }
+                        pendingRelease = rel
+                        if (delay > 0L) {
+                            uiHandler.postDelayed(rel, delay)
+                        } else {
+                            rel.run()
+                        }
                         true
                     }
                     else -> false
@@ -210,40 +273,43 @@ class GP2SDLActivity : SDLActivity() {
         val root = window.decorView.findViewById<ViewGroup>(android.R.id.content) ?: return
 
         // ============================================================
-        // 1) TOP-RIGHT BAR:
-        //    - 2D Menu: ESC + ENTER (no D-pad; 1:1 touch mouse has full screen)
-        //    - 3D Race: PIT / MENU toggle + ESC + ENTER
+        // 1) TOP BAR:
+        //    - 2D Main Menu: ONLY top-right ESC + ENTER (no D-Pad; 1:1 touch mouse intact)
+        //    - 3D Race / Practice: Top-center PIT / MENU toggle + top-right ESC + ENTER
         // ============================================================
         val topActionLayer = FrameLayout(this)
+
+        // Top-center PIT / MENU toggle button (visible ONLY in 3D Race / Practice)
+        val pitBtn = Button(this).apply {
+            text = "PIT / MENU"
+            textSize = 13f
+            isAllCaps = false
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setTextColor(Color.WHITE)
+            background = makeBtnBg(false)
+            visibility = View.GONE
+            setOnClickListener {
+                pitMenuMode = !pitMenuMode
+                if (pitMenuMode) clearDrivingControls()
+                updateRaceSubOverlay()
+            }
+        }
+        btnPitToggle = pitBtn
+        topActionLayer.addView(
+            pitBtn,
+            FrameLayout.LayoutParams(dp(116), dp(40), Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                .apply { topMargin = dp(12) }
+        )
+
+        // Top-right ESC + ENTER (kept clean in 2D Main Menu and Race)
         val topActionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-
-            val pitBtn = Button(context).apply {
-                text = "PIT / MENU"
-                textSize = 12f
-                isAllCaps = false
-                setPadding(dp(8), dp(2), dp(8), dp(2))
-                setTextColor(Color.WHITE)
-                background = makeBtnBg(false)
-                visibility = View.GONE
-                setOnClickListener {
-                    pitMenuMode = !pitMenuMode
-                    if (pitMenuMode) clearDrivingControls()
-                    updateRaceSubOverlay()
-                }
-            }
-            btnPitToggle = pitBtn
             addView(
-                pitBtn,
-                LinearLayout.LayoutParams(dp(96), dp(40)).apply { rightMargin = dp(8) }
-            )
-
-            addView(
-                makeOverlayBtn("ESC") { pressed -> nativeSetKeyState(27, 0x01, pressed) },
+                makeTimedKeyBtn("ESC", 27, 0x01, 13f),
                 LinearLayout.LayoutParams(dp(64), dp(40)).apply { rightMargin = dp(8) }
             )
             addView(
-                makeOverlayBtn("ENTER") { pressed -> nativeSetKeyState(13, 0x1C, pressed) },
+                makeTimedKeyBtn("ENTER", 13, 0x1C, 13f),
                 LinearLayout.LayoutParams(dp(74), dp(40))
             )
         }
@@ -253,13 +319,14 @@ class GP2SDLActivity : SDLActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END
-            ).apply { setMargins(0, dp(14), dp(14), 0) }
+            ).apply { setMargins(0, dp(12), dp(14), 0) }
         )
 
         // ============================================================
-        // 2) 3D RACE OVERLAY (auto-shown only during 3D race):
+        // 2) 3D RACE / PRACTICE OVERLAY (auto-shown only during 3D mode):
         //    2a) Driving Layer: < STEER / STEER >, GAS / BRAKE, GEAR - / GEAR +
-        //    2b) Pit/Garage D-Pad Layer (toggled via PIT / MENU button)
+        //    2b) PIT / MENU Layer (toggled via top PIT / MENU button):
+        //        Left: D-Pad (▲, ▼, ◄, ►) | Right: large ENTER + BACK (ESC)
         // ============================================================
         val raceLayer = FrameLayout(this).apply {
             visibility = View.GONE
@@ -268,17 +335,17 @@ class GP2SDLActivity : SDLActivity() {
         // --- 2a) DRIVING CONTROLS ---
         val driveLayer = FrameLayout(this)
 
-        // Bottom-left: Steering Left / Right (pure ',' / '.' + analog X via syncControls, zero arrow collision)
+        // Bottom-left: Continuous Steering Left / Right (',' / '.' + Gameport X, zero arrow conflict)
         val steerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(makeOverlayBtn("< STEER") { pressed ->
                 steerLeft = pressed
                 syncControls()
-            }, LinearLayout.LayoutParams(dp(94), dp(64)).apply { rightMargin = dp(10) })
+            }, LinearLayout.LayoutParams(dp(96), dp(66)).apply { rightMargin = dp(10) })
             addView(makeOverlayBtn("STEER >") { pressed ->
                 steerRight = pressed
                 syncControls()
-            }, LinearLayout.LayoutParams(dp(94), dp(64)))
+            }, LinearLayout.LayoutParams(dp(96), dp(66)))
         }
         driveLayer.addView(
             steerRow,
@@ -289,7 +356,7 @@ class GP2SDLActivity : SDLActivity() {
             ).apply { setMargins(dp(16), 0, 0, dp(16)) }
         )
 
-        // Bottom-right: Gear - / Gear + and BRAKE / GAS (isolated from menu/pit confirm latch)
+        // Bottom-right: GEAR - / GEAR + and BRAKE / GAS (isolated from menu/pit latches)
         val pedalCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val gearRow = LinearLayout(context).apply {
@@ -297,22 +364,22 @@ class GP2SDLActivity : SDLActivity() {
                 addView(makeOverlayBtn("GEAR -") { pressed ->
                     gearDown = pressed
                     syncControls()
-                }, LinearLayout.LayoutParams(dp(82), dp(46)).apply { rightMargin = dp(10) })
+                }, LinearLayout.LayoutParams(dp(84), dp(48)).apply { rightMargin = dp(10) })
                 addView(makeOverlayBtn("GEAR +") { pressed ->
                     gearUp = pressed
                     syncControls()
-                }, LinearLayout.LayoutParams(dp(82), dp(46)))
+                }, LinearLayout.LayoutParams(dp(84), dp(48)))
             }
             val gasBrakeRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 addView(makeOverlayBtn("BRAKE") { pressed ->
                     brake = pressed
                     syncControls()
-                }, LinearLayout.LayoutParams(dp(82), dp(64)).apply { rightMargin = dp(10) })
+                }, LinearLayout.LayoutParams(dp(84), dp(66)).apply { rightMargin = dp(10) })
                 addView(makeOverlayBtn("GAS") { pressed ->
                     throttle = pressed
                     syncControls()
-                }, LinearLayout.LayoutParams(dp(82), dp(64)))
+                }, LinearLayout.LayoutParams(dp(84), dp(66)))
             }
             addView(gearRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -329,37 +396,28 @@ class GP2SDLActivity : SDLActivity() {
             ).apply { setMargins(0, 0, dp(16), dp(16)) }
         )
 
-        // --- 2b) PIT / GARAGE MENU D-PAD OVERLAY ---
+        // --- 2b) PIT / MENU D-PAD + LARGE ENTER / BACK (ESC) OVERLAY ---
         val pitLayer = FrameLayout(this).apply {
             visibility = View.GONE
         }
-        val dpadSize = dp(52)
-        val dpadGap = dp(4)
+        val dpadSize = dp(58)
+        val dpadGap = dp(5)
         val dpadCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             addView(
-                makeOverlayBtn("▲") { pressed ->
-                    nativeSetKeyState(0, 0x48, pressed)
-                    nativeSetKeyState('a'.code, 0x1E, pressed)
-                },
+                makeTimedKeyBtn("▲", 0, 0x48, 18f),
                 LinearLayout.LayoutParams(dpadSize, dpadSize).apply { bottomMargin = dpadGap }
             )
             val midRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(
-                    makeOverlayBtn("◄") { pressed ->
-                        nativeSetKeyState(0, 0x4B, pressed)
-                        nativeSetKeyState(','.code, 0x33, pressed)
-                    },
+                    makeTimedKeyBtn("◄", 0, 0x4B, 18f),
                     LinearLayout.LayoutParams(dpadSize, dpadSize).apply { rightMargin = dpadSize + dpadGap * 2 }
                 )
                 addView(
-                    makeOverlayBtn("►") { pressed ->
-                        nativeSetKeyState(0, 0x4D, pressed)
-                        nativeSetKeyState('.'.code, 0x34, pressed)
-                    },
+                    makeTimedKeyBtn("►", 0, 0x4D, 18f),
                     LinearLayout.LayoutParams(dpadSize, dpadSize)
                 )
             }
@@ -368,10 +426,7 @@ class GP2SDLActivity : SDLActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dpadGap })
             addView(
-                makeOverlayBtn("▼") { pressed ->
-                    nativeSetKeyState(0, 0x50, pressed)
-                    nativeSetKeyState('z'.code, 0x2C, pressed)
-                },
+                makeTimedKeyBtn("▼", 0, 0x50, 18f),
                 LinearLayout.LayoutParams(dpadSize, dpadSize)
             )
         }
@@ -381,34 +436,19 @@ class GP2SDLActivity : SDLActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START
-            ).apply { setMargins(dp(16), 0, 0, dp(16)) }
+            ).apply { setMargins(dp(18), 0, 0, dp(18)) }
         )
 
+        // Right side: large, unmistakable BACK (ESC) and ENTER buttons (stays open until PIT / MENU toggled again)
         val pitActionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(
-                makeOverlayBtn("ESC") { pressed ->
-                    nativeSetKeyState(27, 0x01, pressed)
-                    if (!pressed && pitMenuMode) {
-                        pitMenuMode = false
-                        updateRaceSubOverlay()
-                    }
-                },
-                LinearLayout.LayoutParams(dp(74), dp(52)).apply { rightMargin = dp(10) }
+                makeTimedKeyBtn("BACK\n(ESC)", 27, 0x01, 14f, Color.argb(145, 130, 36, 36)),
+                LinearLayout.LayoutParams(dp(96), dp(68)).apply { rightMargin = dp(12) }
             )
             addView(
-                makeOverlayBtn("ENTER") { pressed ->
-                    nativeSetKeyState(13, 0x1C, pressed)
-                    if (!pressed && pitMenuMode) {
-                        uiHandler.postDelayed({
-                            if (pitMenuMode) {
-                                pitMenuMode = false
-                                updateRaceSubOverlay()
-                            }
-                        }, 250L)
-                    }
-                },
-                LinearLayout.LayoutParams(dp(92), dp(52))
+                makeTimedKeyBtn("ENTER", 13, 0x1C, 16f, Color.argb(150, 32, 118, 62)),
+                LinearLayout.LayoutParams(dp(110), dp(68))
             )
         }
         pitLayer.addView(
@@ -417,7 +457,7 @@ class GP2SDLActivity : SDLActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.END
-            ).apply { setMargins(0, 0, dp(16), dp(20)) }
+            ).apply { setMargins(0, 0, dp(18), dp(22)) }
         )
 
         val fullParams = ViewGroup.LayoutParams(

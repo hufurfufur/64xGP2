@@ -1044,9 +1044,9 @@ bool RecompRuntime::RunFastFlat32(uint32_t max_steps) {
         // 0x00..0x0F
         &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_slow,
         &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_0F,
-        // 0x10..0x1F (ADC/SBB -> slow)
-        &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow, &&L_slow,
-        &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow, &&L_slow,
+        // 0x10..0x1F (ADC/SBB fast path)
+        &&L_adcsbb8, &&L_adcsbb32, &&L_adcsbb8, &&L_adcsbb32, &&L_adcsbb8i, &&L_adcsbb32i, &&L_slow, &&L_slow,
+        &&L_adcsbb8, &&L_adcsbb32, &&L_adcsbb8, &&L_adcsbb32, &&L_adcsbb8i, &&L_adcsbb32i, &&L_slow, &&L_slow,
         // 0x20..0x2F (AND/SUB)
         &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_slow,
         &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_slow,
@@ -1060,7 +1060,7 @@ bool RecompRuntime::RunFastFlat32(uint32_t max_steps) {
         &&L_push32,&&L_push32,&&L_push32,&&L_push32,&&L_push32,&&L_push32, &&L_push32,&&L_push32,
         &&L_pop32, &&L_pop32, &&L_pop32, &&L_pop32, &&L_pop32, &&L_pop32,  &&L_pop32, &&L_pop32,
         // 0x60..0x6F
-        &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_66,    &&L_slow,
+        &&L_60,    &&L_61,    &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_66,    &&L_slow,
         &&L_68,    &&L_69,    &&L_6A,    &&L_6B,    &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
         // 0x70..0x7F (Jcc short)
         &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,   &&L_jcc8,  &&L_jcc8,
@@ -1070,10 +1070,10 @@ bool RecompRuntime::RunFastFlat32(uint32_t max_steps) {
         &&L_88,    &&L_89,    &&L_8A,    &&L_8B,    &&L_slow,  &&L_8D,     &&L_slow,  &&L_8F,
         // 0x90..0x9F
         &&L_90,    &&L_xchg32,&&L_xchg32,&&L_xchg32,&&L_xchg32,&&L_xchg32, &&L_xchg32,&&L_xchg32,
-        &&L_98,    &&L_99,    &&L_slow,  &&L_90,    &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        &&L_98,    &&L_99,    &&L_slow,  &&L_90,    &&L_9C,    &&L_9D,     &&L_slow,  &&L_slow,
         // 0xA0..0xAF
-        &&L_A0,    &&L_A1,    &&L_A2,    &&L_A3,    &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
-        &&L_A8,    &&L_A9,    &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        &&L_A0,    &&L_A1,    &&L_A2,    &&L_A3,    &&L_A4,    &&L_A5,     &&L_slow,  &&L_slow,
+        &&L_A8,    &&L_A9,    &&L_AA,    &&L_AB,    &&L_AC,    &&L_AD,     &&L_slow,  &&L_slow,
         // 0xB0..0xBF
         &&L_mov8i, &&L_mov8i, &&L_mov8i, &&L_mov8i, &&L_mov8i, &&L_mov8i,  &&L_mov8i, &&L_mov8i,
         &&L_mov32i,&&L_mov32i,&&L_mov32i,&&L_mov32i,&&L_mov32i,&&L_mov32i, &&L_mov32i,&&L_mov32i,
@@ -1084,11 +1084,11 @@ bool RecompRuntime::RunFastFlat32(uint32_t max_steps) {
         &&L_sh8,   &&L_sh32,  &&L_sh8,   &&L_sh32,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
         &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
         // 0xE0..0xEF
-        &&L_slow,  &&L_slow,  &&L_E2,    &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
-        &&L_E8,    &&L_E9,    &&L_slow,  &&L_EB,    &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        &&L_slow,  &&L_slow,  &&L_E2,    &&L_slow,  &&L_E4,    &&L_slow,   &&L_E6,    &&L_slow,
+        &&L_E8,    &&L_E9,    &&L_slow,  &&L_EB,    &&L_EC,    &&L_slow,   &&L_EE,    &&L_slow,
         // 0xF0..0xFF
         &&L_slow,  &&L_slow,  &&L_slow,  &&L_F3,    &&L_slow,  &&L_slow,   &&L_F6,    &&L_F7,
-        &&L_F8,    &&L_F9,    &&L_slow,  &&L_slow,  &&L_FC,    &&L_FD,     &&L_slow,  &&L_FF,
+        &&L_F8,    &&L_F9,    &&L_slow,  &&L_slow,  &&L_FC,    &&L_FD,     &&L_FE,    &&L_FF,
     };
 
     uint32_t remaining = max_steps;
@@ -1408,6 +1408,209 @@ L_8F: { // POP r/m32
     DISPATCH_NEXT();
 }
 
+L_60: { // PUSHAD
+    uint32_t orig_esp = regs[4];
+    uint32_t sp = orig_esp - 32u;
+    regs[4] = sp;
+    if (__builtin_expect(sp + 32u <= mem_size && (sp - 0xA0000u) >= 0x20000u, 1)) {
+        wr32(sp + 28u, regs[0]);
+        wr32(sp + 24u, regs[1]);
+        wr32(sp + 20u, regs[2]);
+        wr32(sp + 16u, regs[3]);
+        wr32(sp + 12u, orig_esp);
+        wr32(sp + 8u,  regs[5]);
+        wr32(sp + 4u,  regs[6]);
+        wr32(sp + 0u,  regs[7]);
+    } else {
+        cpu_.write32(sp + 28u, regs[0]);
+        cpu_.write32(sp + 24u, regs[1]);
+        cpu_.write32(sp + 20u, regs[2]);
+        cpu_.write32(sp + 16u, regs[3]);
+        cpu_.write32(sp + 12u, orig_esp);
+        cpu_.write32(sp + 8u,  regs[5]);
+        cpu_.write32(sp + 4u,  regs[6]);
+        cpu_.write32(sp + 0u,  regs[7]);
+    }
+    DISPATCH_NEXT();
+}
+
+L_61: { // POPAD
+    uint32_t sp = regs[4];
+    regs[7] = rd32(sp + 0u);
+    regs[6] = rd32(sp + 4u);
+    regs[5] = rd32(sp + 8u);
+    regs[3] = rd32(sp + 16u);
+    regs[2] = rd32(sp + 20u);
+    regs[1] = rd32(sp + 24u);
+    regs[0] = rd32(sp + 28u);
+    regs[4] = sp + 32u;
+    DISPATCH_NEXT();
+}
+
+L_9C: { // PUSHFD
+    materialize_flags();
+    uint32_t sp = regs[4] - 4u;
+    regs[4] = sp;
+    wr32(sp, cpu_.eflags);
+    DISPATCH_NEXT();
+}
+
+L_9D: { // POPFD
+    uint32_t sp = regs[4];
+    regs[4] = sp + 4u;
+    cpu_.eflags = (rd32(sp) & 0x00257FD5u) | 0x00000002u;
+    lf_op = LF_NONE;
+    DISPATCH_NEXT();
+}
+
+L_A4: { // MOVSB
+    int32_t step = cpu_.df() ? -1 : 1;
+    wr8(regs[7], rd8(regs[6]));
+    regs[6] = static_cast<uint32_t>(static_cast<int32_t>(regs[6]) + step);
+    regs[7] = static_cast<uint32_t>(static_cast<int32_t>(regs[7]) + step);
+    DISPATCH_NEXT();
+}
+
+L_A5: { // MOVSD
+    int32_t step = cpu_.df() ? -4 : 4;
+    wr32(regs[7], rd32(regs[6]));
+    regs[6] = static_cast<uint32_t>(static_cast<int32_t>(regs[6]) + step);
+    regs[7] = static_cast<uint32_t>(static_cast<int32_t>(regs[7]) + step);
+    DISPATCH_NEXT();
+}
+
+L_AA: { // STOSB
+    int32_t step = cpu_.df() ? -1 : 1;
+    wr8(regs[7], static_cast<uint8_t>(regs[0] & 0xFFu));
+    regs[7] = static_cast<uint32_t>(static_cast<int32_t>(regs[7]) + step);
+    DISPATCH_NEXT();
+}
+
+L_AB: { // STOSD
+    int32_t step = cpu_.df() ? -4 : 4;
+    wr32(regs[7], regs[0]);
+    regs[7] = static_cast<uint32_t>(static_cast<int32_t>(regs[7]) + step);
+    DISPATCH_NEXT();
+}
+
+L_AC: { // LODSB
+    int32_t step = cpu_.df() ? -1 : 1;
+    set_r8(0, rd8(regs[6]));
+    regs[6] = static_cast<uint32_t>(static_cast<int32_t>(regs[6]) + step);
+    DISPATCH_NEXT();
+}
+
+L_AD: { // LODSD
+    int32_t step = cpu_.df() ? -4 : 4;
+    regs[0] = rd32(regs[6]);
+    regs[6] = static_cast<uint32_t>(static_cast<int32_t>(regs[6]) + step);
+    DISPATCH_NEXT();
+}
+
+L_E4: { // IN AL, imm8
+    uint8_t port = mem[eip++];
+    uint8_t v = cpu_.hal ? static_cast<uint8_t>(cpu_.hal->PortIn(port, 1) & 0xFFu) : 0xFFu;
+    set_r8(0, v);
+    DISPATCH_NEXT();
+}
+
+L_E6: { // OUT imm8, AL
+    uint8_t port = mem[eip++];
+    if (cpu_.hal) cpu_.hal->PortOut(port, regs[0] & 0xFFu, 1);
+    DISPATCH_NEXT();
+}
+
+L_EC: { // IN AL, DX
+    uint16_t port = static_cast<uint16_t>(regs[2] & 0xFFFFu);
+    uint8_t v = cpu_.hal ? static_cast<uint8_t>(cpu_.hal->PortIn(port, 1) & 0xFFu) : 0xFFu;
+    set_r8(0, v);
+    DISPATCH_NEXT();
+}
+
+L_EE: { // OUT DX, AL
+    uint16_t port = static_cast<uint16_t>(regs[2] & 0xFFFFu);
+    if (cpu_.hal) cpu_.hal->PortOut(port, regs[0] & 0xFFu, 1);
+    DISPATCH_NEXT();
+}
+
+L_adcsbb32: { // ADC (0x11, 0x13) / SBB (0x19, 0x1B) r/m32, r32 | r32, r/m32
+    sync_cf_only();
+    const uint32_t cin = (cpu_.eflags & FLAG_CF) ? 1u : 0u;
+    const bool is_sub = (op & 8u) != 0;
+    const bool dir_reg = (op & 2u) != 0;
+    uint8_t mrm = mem[eip++];
+    uint8_t reg = (mrm >> 3) & 7;
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint32_t rmv = is_mem ? rd32(addr = decode_ea32(mrm)) : regs[mrm & 7];
+    uint32_t a = dir_reg ? regs[reg] : rmv;
+    uint32_t b = dir_reg ? rmv : regs[reg];
+    uint32_t r = is_sub ? SubWithFlags(cpu_, a, b, cin, 32) : AddWithFlags(cpu_, a, b, cin, 32);
+    lf_op = LF_NONE;
+    if (dir_reg) regs[reg] = r;
+    else if (is_mem) wr32(addr, r);
+    else regs[mrm & 7] = r;
+    DISPATCH_NEXT();
+}
+
+L_adcsbb8: { // ADC (0x10, 0x12) / SBB (0x18, 0x1A) r/m8, r8 | r8, r/m8
+    sync_cf_only();
+    const uint32_t cin = (cpu_.eflags & FLAG_CF) ? 1u : 0u;
+    const bool is_sub = (op & 8u) != 0;
+    const bool dir_reg = (op & 2u) != 0;
+    uint8_t mrm = mem[eip++];
+    uint8_t reg = (mrm >> 3) & 7;
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint8_t rmv = is_mem ? rd8(addr = decode_ea32(mrm)) : get_r8(mrm & 7);
+    uint8_t a = dir_reg ? get_r8(reg) : rmv;
+    uint8_t b = dir_reg ? rmv : get_r8(reg);
+    uint8_t r = static_cast<uint8_t>(is_sub ? SubWithFlags(cpu_, a, b, cin, 8) : AddWithFlags(cpu_, a, b, cin, 8));
+    lf_op = LF_NONE;
+    if (dir_reg) set_r8(reg, r);
+    else if (is_mem) wr8(addr, r);
+    else set_r8(mrm & 7, r);
+    DISPATCH_NEXT();
+}
+
+L_adcsbb32i: { // ADC EAX, imm32 (0x15) / SBB EAX, imm32 (0x1D)
+    sync_cf_only();
+    const uint32_t cin = (cpu_.eflags & FLAG_CF) ? 1u : 0u;
+    uint32_t b = f32();
+    regs[0] = (op & 8u) ? SubWithFlags(cpu_, regs[0], b, cin, 32) : AddWithFlags(cpu_, regs[0], b, cin, 32);
+    lf_op = LF_NONE;
+    DISPATCH_NEXT();
+}
+
+L_adcsbb8i: { // ADC AL, imm8 (0x14) / SBB AL, imm8 (0x1C)
+    sync_cf_only();
+    const uint32_t cin = (cpu_.eflags & FLAG_CF) ? 1u : 0u;
+    uint8_t b = mem[eip++];
+    uint8_t a = static_cast<uint8_t>(regs[0] & 0xFFu);
+    uint8_t r = static_cast<uint8_t>((op & 8u) ? SubWithFlags(cpu_, a, b, cin, 8) : AddWithFlags(cpu_, a, b, cin, 8));
+    set_r8(0, r);
+    lf_op = LF_NONE;
+    DISPATCH_NEXT();
+}
+
+L_FE: { // INC/DEC r/m8
+    uint32_t save_eip = eip;
+    uint8_t mrm = mem[eip++];
+    uint8_t kind = (mrm >> 3) & 7;
+    if (__builtin_expect(kind > 1, 0)) { eip = save_eip; goto L_slow; }
+    sync_cf_only();
+    uint32_t cf_keep = cpu_.eflags & FLAG_CF;
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint8_t v = is_mem ? rd8(addr = decode_ea32(mrm)) : get_r8(mrm & 7);
+    uint8_t r = static_cast<uint8_t>((kind == 0) ? AddWithFlags(cpu_, v, 1u, 0, 8) : SubWithFlags(cpu_, v, 1u, 0, 8));
+    cpu_.eflags = (cpu_.eflags & ~FLAG_CF) | cf_keep;
+    lf_op = LF_NONE;
+    if (is_mem) wr8(addr, r);
+    else set_r8(mrm & 7, r);
+    DISPATCH_NEXT();
+}
+
 L_66: { // Fast path for most frequent 16-bit operand-size instructions
     uint8_t op16b = mem[eip++];
     if (op16b == 0x89) { // MOV r/m16, r16
@@ -1442,6 +1645,78 @@ L_66: { // Fast path for most frequent 16-bit operand-size instructions
     }
     if (op16b == 0xA1) { regs[0] = (regs[0] & 0xFFFF0000u) | rd16(f32()); DISPATCH_NEXT(); }
     if (op16b == 0xA3) { wr16(f32(), static_cast<uint16_t>(regs[0] & 0xFFFFu)); DISPATCH_NEXT(); }
+    if (op16b >= 0x40 && op16b <= 0x4F) { // INC/DEC r16
+        sync_cf_only();
+        uint32_t cf_keep = cpu_.eflags & FLAG_CF;
+        int r = op16b & 7;
+        uint16_t v = static_cast<uint16_t>(regs[r] & 0xFFFFu);
+        uint16_t res = static_cast<uint16_t>((op16b < 0x48) ? AddWithFlags(cpu_, v, 1u, 0, 16) : SubWithFlags(cpu_, v, 1u, 0, 16));
+        cpu_.eflags = (cpu_.eflags & ~FLAG_CF) | cf_keep;
+        lf_op = LF_NONE;
+        regs[r] = (regs[r] & 0xFFFF0000u) | res;
+        DISPATCH_NEXT();
+    }
+    if (op16b >= 0x50 && op16b <= 0x57) { // PUSH r16
+        uint32_t sp = regs[4] - 2u;
+        regs[4] = sp;
+        wr16(sp, static_cast<uint16_t>(regs[op16b & 7] & 0xFFFFu));
+        DISPATCH_NEXT();
+    }
+    if (op16b >= 0x58 && op16b <= 0x5F) { // POP r16
+        uint32_t sp = regs[4];
+        regs[4] = sp + 2u;
+        int r = op16b & 7;
+        regs[r] = (regs[r] & 0xFFFF0000u) | rd16(sp);
+        DISPATCH_NEXT();
+    }
+    if ((op16b & 0xC4u) == 0x00u && (op16b & 1u) != 0 && ((op16b >> 3) & 7) != 2 && ((op16b >> 3) & 7) != 3) {
+        // 16-bit ALU r/m16, r16 or r16, r/m16 (ADD, OR, AND, SUB, XOR, CMP)
+        uint8_t kind = (op16b >> 3) & 7;
+        bool dir_reg = (op16b & 2) != 0;
+        uint8_t mrm = mem[eip++];
+        uint8_t reg = (mrm >> 3) & 7;
+        uint32_t addr = 0;
+        bool is_mem = ((mrm >> 6) != 3);
+        uint16_t rmv = is_mem ? rd16(addr = decode_ea32(mrm)) : static_cast<uint16_t>(regs[mrm & 7] & 0xFFFFu);
+        uint16_t regv = static_cast<uint16_t>(regs[reg] & 0xFFFFu);
+        uint16_t a = dir_reg ? regv : rmv;
+        uint16_t b = dir_reg ? rmv : regv;
+        bool wb = true;
+        uint16_t res = static_cast<uint16_t>(ExecAluOp(cpu_, kind, a, b, 16, wb));
+        lf_op = LF_NONE;
+        if (wb) {
+            if (dir_reg) regs[reg] = (regs[reg] & 0xFFFF0000u) | res;
+            else if (is_mem) wr16(addr, res);
+            else regs[mrm & 7] = (regs[mrm & 7] & 0xFFFF0000u) | res;
+        }
+        DISPATCH_NEXT();
+    }
+    if (op16b == 0x81 || op16b == 0x83) { // Group 1 r/m16, imm16 / sign-ext imm8
+        uint32_t save_eip = eip;
+        uint8_t mrm = mem[eip++];
+        uint8_t kind = (mrm >> 3) & 7;
+        if (kind == 2 || kind == 3) { eip = save_eip - 1u; goto L_slow; }
+        uint32_t addr = 0;
+        bool is_mem = ((mrm >> 6) != 3);
+        uint16_t a = is_mem ? rd16(addr = decode_ea32(mrm)) : static_cast<uint16_t>(regs[mrm & 7] & 0xFFFFu);
+        uint16_t b = (op16b == 0x81) ? f16() : static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(mem[eip++])));
+        bool wb = true;
+        uint16_t res = static_cast<uint16_t>(ExecAluOp(cpu_, kind, a, b, 16, wb));
+        lf_op = LF_NONE;
+        if (wb) {
+            if (is_mem) wr16(addr, res);
+            else regs[mrm & 7] = (regs[mrm & 7] & 0xFFFF0000u) | res;
+        }
+        DISPATCH_NEXT();
+    }
+    if (op16b == 0x85) { // TEST r/m16, r16
+        uint8_t mrm = mem[eip++];
+        uint16_t a = ((mrm >> 6) == 3) ? static_cast<uint16_t>(regs[mrm & 7] & 0xFFFFu) : rd16(decode_ea32(mrm));
+        uint16_t b = static_cast<uint16_t>(regs[(mrm >> 3) & 7] & 0xFFFFu);
+        SetFlagsLogic(cpu_, a & b, 16);
+        lf_op = LF_NONE;
+        DISPATCH_NEXT();
+    }
     eip--; // rewind op16b so L_slow sees 0x66
     goto L_slow;
 }
@@ -1966,6 +2241,43 @@ L_0F: {
         bool ovf = (p != static_cast<int32_t>(p));
         if (ovf) cpu_.eflags |= (FLAG_CF | FLAG_OF);
         else cpu_.eflags &= ~(FLAG_CF | FLAG_OF);
+        DISPATCH_NEXT();
+    }
+    if (op2 >= 0x90 && op2 <= 0x9F) { // SETcc r/m8
+        uint8_t mrm = mem[eip++];
+        uint8_t v = eval_cond_fast(op2 & 0x0F) ? 1u : 0u;
+        if ((mrm >> 6) == 3) set_r8(mrm & 7, v);
+        else wr8(decode_ea32(mrm), v);
+        DISPATCH_NEXT();
+    }
+    if (op2 == 0xA4 || op2 == 0xA5 || op2 == 0xAC || op2 == 0xAD) { // SHLD / SHRD r/m32, r32, imm8/CL
+        uint8_t mrm = mem[eip++];
+        uint8_t reg = (mrm >> 3) & 7;
+        uint32_t addr = 0;
+        bool is_mem = ((mrm >> 6) != 3);
+        uint32_t dst = is_mem ? rd32(addr = decode_ea32(mrm)) : regs[mrm & 7];
+        uint32_t src = regs[reg];
+        uint8_t cnt = ((op2 & 1u) == 0) ? (mem[eip++] & 31u) : static_cast<uint8_t>(regs[1] & 31u);
+        if (cnt != 0) {
+            uint32_t res = 0;
+            bool cf = false;
+            if (op2 == 0xA4 || op2 == 0xA5) { // SHLD
+                cf = ((dst >> (32u - cnt)) & 1u) != 0;
+                res = (dst << cnt) | (src >> (32u - cnt));
+            } else { // SHRD
+                cf = ((dst >> (cnt - 1u)) & 1u) != 0;
+                res = (dst >> cnt) | (src << (32u - cnt));
+            }
+            if (is_mem) wr32(addr, res);
+            else regs[mrm & 7] = res;
+            uint32_t f = cpu_.eflags & ~kLogicFlagsMask;
+            if (cf) f |= FLAG_CF;
+            if (res == 0) f |= FLAG_ZF;
+            if (res & 0x80000000u) f |= FLAG_SF;
+            if (kParityEven[res & 0xFFu]) f |= FLAG_PF;
+            cpu_.eflags = f;
+            lf_op = LF_NONE;
+        }
         DISPATCH_NEXT();
     }
     eip--; // rewind op2 so L_slow sees 0x0F

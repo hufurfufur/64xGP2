@@ -24,7 +24,7 @@ target_include_directories(gp2_recomp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sr
 if(ANDROID)
     target_compile_options(gp2_recomp_core PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -flto=thin -DNDEBUG)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(gp2_recomp_core PRIVATE -O3 -fomit-frame-pointer)
+    target_compile_options(gp2_recomp_core PRIVATE -O3 -fomit-frame-pointer -DNDEBUG)
 endif()
 
 if(GP2_BUILD_TOOLS)

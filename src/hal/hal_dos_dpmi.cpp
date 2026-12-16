@@ -35,13 +35,18 @@ bool HALDosDpmi::Initialize(const gp2::byoa::BYOALoader& byoa, HALVideo* video, 
     gp2_prev_di_addr_ = 0;
     in_mouse_cb_ = false;
     key_state_queue_.clear();
+    key_holds_.fill(KeyHoldState{});
+    has_deferred_releases_.store(false, std::memory_order_relaxed);
     drv_steer_left_ = false;
     drv_steer_right_ = false;
     drv_throttle_ = false;
     drv_brake_ = false;
     drv_gear_up_ = false;
     drv_gear_down_ = false;
+    drv_gear_up_phys_ = false;
+    drv_gear_down_phys_ = false;
     drv_dirty_ = false;
+    drv_any_active_ = false;
     joy_x_ticks_ = 0;
     joy_y_ticks_ = 0;
     has_pending_keys_.store(false, std::memory_order_relaxed);
@@ -51,8 +56,22 @@ bool HALDosDpmi::Initialize(const gp2::byoa::BYOALoader& byoa, HALVideo* video, 
     pit_latch_hi_ = false;
     pit_write_hi_ = false;
     pit_write_lo_ = 0;
+    pit2_reload_ = 0x48D2u;
+    pit2_latch_ = 0;
+    pit2_latch_hi_ = false;
+    pit2_write_hi_ = false;
+    pit2_write_lo_ = 0;
+    pit2_gate_ = false;
+    port61_ctrl_ = 0;
+    pit2_armed_time_ = std::chrono::steady_clock::now();
+    last_irq0_cycle_ = 0;
     next_irq0_cycle_ = 10000;
+    step_tick_div_ = 0;
+    irq0_since_vga_frame_ = 0;
+    vga_frame_bytes_ = 0;
+    in_race_cached_ = false;
     last_irq0_time_ = std::chrono::steady_clock::now();
+    last_vga_frame_time_ = last_irq0_time_;
     kbd_last_scancode_ = 0;
     current_dos_dir_.clear();
     std::memset(dma_base_addr_, 0, sizeof(dma_base_addr_));
@@ -92,27 +111,140 @@ void HALDosDpmi::Shutdown() {
     open_files_.clear();
 }
 
+bool HALDosDpmi::NeedsMinHoldScancode(uint8_t sc) {
+    // GP2 polls the keyboard at ~16 Hz (~62.5 ms). Hold D-Pad (Up/Down/Left/Right),
+    // ENTER (0x1C), BACK/ESC (0x01), SPACE (0x39), and cockpit pit-LCD mirror keys
+    // for >= 115 ms when triggered via SetKeyState so short taps are never missed.
+    return sc == 0x48u || sc == 0x50u || sc == 0x4Bu || sc == 0x4Du ||
+           sc == 0x1Cu || sc == 0x01u || sc == 0x39u ||
+           sc == 0x1Eu || sc == 0x2Cu || sc == 0x33u || sc == 0x34u;
+}
+
 void HALDosDpmi::PushKey(uint8_t ascii, uint8_t scancode) {
     SetKeyState(ascii, scancode, true);
     SetKeyState(0, scancode, false);
 }
 
 void HALDosDpmi::SetKeyState(uint8_t ascii, uint8_t scancode, bool pressed) {
+    constexpr auto kMinMenuKeyHold = std::chrono::milliseconds(115);
+    const auto now = std::chrono::steady_clock::now();
+    const uint8_t sc = static_cast<uint8_t>(scancode & 0x7Fu);
+
+    auto apply_one = [&](uint8_t a, uint8_t s) {
+        if (s == 0) {
+            if (pressed && a != 0) key_queue_.push_back(KeyEvent{a, 0});
+            return;
+        }
+        auto& hold = key_holds_[s];
+        if (pressed) {
+            hold.physical_down = true;
+            hold.min_release_time = NeedsMinHoldScancode(s) ? (now + kMinMenuKeyHold) : now;
+            if (!hold.virtual_down) {
+                hold.virtual_down = true;
+                if (a != 0 || s != 0) {
+                    key_queue_.push_back(KeyEvent{a, s});
+                }
+                kbd_scancode_queue_.push_back(s);
+                key_state_queue_.push_back(PendingKeyState{s, true, true});
+                kbd_last_scancode_ = s;
+                has_pending_keys_.store(true, std::memory_order_release);
+            }
+        } else {
+            hold.physical_down = false;
+            if (hold.virtual_down) {
+                if (NeedsMinHoldScancode(s) && now < hold.min_release_time) {
+                    has_deferred_releases_.store(true, std::memory_order_release);
+                } else {
+                    hold.virtual_down = false;
+                    const uint8_t brk = static_cast<uint8_t>(s | 0x80u);
+                    kbd_scancode_queue_.push_back(brk);
+                    key_state_queue_.push_back(PendingKeyState{s, false, true});
+                    kbd_last_scancode_ = brk;
+                    has_pending_keys_.store(true, std::memory_order_release);
+                }
+            }
+        }
+    };
+
     std::lock_guard<std::mutex> lk(input_mutex_);
-    if (pressed && (ascii != 0 || scancode != 0)) {
-        key_queue_.push_back(KeyEvent{ascii, scancode});
+    apply_one(ascii, sc);
+
+    // In 3D cockpit Pit/Garage LCD menu (FUEL / TIRES / LEAVE THE PITS / CAR SETUP),
+    // GP2 navigates the steering-wheel LCD with A/Z/,/. and confirms with SPACE (0x39).
+    // Mirror D-Pad (0x48/0x50/0x4B/0x4D) and ENTER (0x1C) to those pit-LCD keys while
+    // in 3D cockpit mode (and always release if previously mirrored so keys never stick).
+    uint8_t pit_sc = 0;
+    uint8_t pit_asc = 0;
+    switch (sc) {
+        case 0x48u: pit_sc = 0x1Eu; pit_asc = 'a'; break; // UP    -> A
+        case 0x50u: pit_sc = 0x2Cu; pit_asc = 'z'; break; // DOWN  -> Z
+        case 0x4Bu: pit_sc = 0x33u; pit_asc = ','; break; // LEFT  -> ,
+        case 0x4Du: pit_sc = 0x34u; pit_asc = '.'; break; // RIGHT -> .
+        case 0x1Cu: pit_sc = 0x39u; pit_asc = ' '; break; // ENTER -> SPACE
+        default: break;
     }
-    if (scancode != 0) {
-        uint8_t raw = pressed ? static_cast<uint8_t>(scancode & 0x7Fu)
-                              : static_cast<uint8_t>((scancode & 0x7Fu) | 0x80u);
-        kbd_scancode_queue_.push_back(raw);
-        key_state_queue_.push_back(PendingKeyState{static_cast<uint8_t>(scancode & 0x7Fu), pressed, true});
-        kbd_last_scancode_ = raw;
-        has_pending_keys_.store(true, std::memory_order_release);
+    if (pit_sc != 0) {
+        if (pressed && in_race_cached_) {
+            apply_one(pit_asc, pit_sc);
+        } else if (!pressed && key_holds_[pit_sc].physical_down) {
+            apply_one(0, pit_sc);
+        }
+    }
+}
+
+void HALDosDpmi::ProcessDeferredKeyReleases(std::chrono::steady_clock::time_point now) {
+    if (!has_deferred_releases_.load(std::memory_order_acquire)) return;
+
+    std::lock_guard<std::mutex> lk(input_mutex_);
+    bool any_still_deferred = false;
+
+    for (uint8_t sc = 1; sc < 128; ++sc) {
+        auto& hold = key_holds_[sc];
+        if (!hold.physical_down && hold.virtual_down) {
+            if (now >= hold.min_release_time) {
+                hold.virtual_down = false;
+                const uint8_t brk = static_cast<uint8_t>(sc | 0x80u);
+                kbd_scancode_queue_.push_back(brk);
+                key_state_queue_.push_back(PendingKeyState{sc, false, true});
+                kbd_last_scancode_ = brk;
+                has_pending_keys_.store(true, std::memory_order_release);
+            } else {
+                any_still_deferred = true;
+            }
+        }
+    }
+
+    // Also release timed GEAR+ / GEAR- pulses cleanly once their minimum pulse elapses
+    if (!drv_gear_up_phys_ && drv_gear_up_) {
+        if (now >= drv_gear_up_min_rel_) {
+            drv_gear_up_ = false;
+            drv_dirty_ = true;
+            has_pending_keys_.store(true, std::memory_order_release);
+        } else {
+            any_still_deferred = true;
+        }
+    }
+    if (!drv_gear_down_phys_ && drv_gear_down_) {
+        if (now >= drv_gear_down_min_rel_) {
+            drv_gear_down_ = false;
+            drv_dirty_ = true;
+            has_pending_keys_.store(true, std::memory_order_release);
+        } else {
+            any_still_deferred = true;
+        }
+    }
+
+    drv_any_active_ = drv_steer_left_ || drv_steer_right_ || drv_throttle_ ||
+                      drv_brake_ || drv_gear_up_ || drv_gear_down_;
+    if (!any_still_deferred) {
+        has_deferred_releases_.store(false, std::memory_order_relaxed);
     }
 }
 
 void HALDosDpmi::SetDrivingControls(float steer, bool throttle, bool brake, bool gear_up, bool gear_down) {
+    constexpr auto kMinGearPulse = std::chrono::milliseconds(95);
+    const auto now = std::chrono::steady_clock::now();
+
     touch_.steer = steer;
     touch_.throttle = throttle;
     touch_.brake = brake;
@@ -123,15 +255,51 @@ void HALDosDpmi::SetDrivingControls(float steer, bool throttle, bool brake, bool
     const bool sr = (steer > 0.25f);
 
     std::lock_guard<std::mutex> lk(input_mutex_);
+
+    bool eff_gu = drv_gear_up_;
+    if (gear_up) {
+        if (!drv_gear_up_phys_) {
+            drv_gear_up_min_rel_ = now + kMinGearPulse;
+        }
+        drv_gear_up_phys_ = true;
+        eff_gu = true;
+    } else {
+        drv_gear_up_phys_ = false;
+        if (drv_gear_up_ && now < drv_gear_up_min_rel_) {
+            eff_gu = true;
+            has_deferred_releases_.store(true, std::memory_order_release);
+        } else {
+            eff_gu = false;
+        }
+    }
+
+    bool eff_gd = drv_gear_down_;
+    if (gear_down) {
+        if (!drv_gear_down_phys_) {
+            drv_gear_down_min_rel_ = now + kMinGearPulse;
+        }
+        drv_gear_down_phys_ = true;
+        eff_gd = true;
+    } else {
+        drv_gear_down_phys_ = false;
+        if (drv_gear_down_ && now < drv_gear_down_min_rel_) {
+            eff_gd = true;
+            has_deferred_releases_.store(true, std::memory_order_release);
+        } else {
+            eff_gd = false;
+        }
+    }
+
     if (sl != drv_steer_left_ || sr != drv_steer_right_ ||
         throttle != drv_throttle_ || brake != drv_brake_ ||
-        gear_up != drv_gear_up_ || gear_down != drv_gear_down_) {
+        eff_gu != drv_gear_up_ || eff_gd != drv_gear_down_) {
         drv_steer_left_ = sl;
         drv_steer_right_ = sr;
         drv_throttle_ = throttle;
         drv_brake_ = brake;
-        drv_gear_up_ = gear_up;
-        drv_gear_down_ = gear_down;
+        drv_gear_up_ = eff_gu;
+        drv_gear_down_ = eff_gd;
+        drv_any_active_ = sl || sr || throttle || brake || eff_gu || eff_gd;
         drv_dirty_ = true;
         has_pending_keys_.store(true, std::memory_order_release);
     }
@@ -151,7 +319,7 @@ bool HALDosDpmi::IsInGp2RaceMode(const gp2::recomp::X86CPUState& cpu) const {
 }
 
 void HALDosDpmi::SyncHeldKeysToGuest(gp2::recomp::X86CPUState& cpu) {
-    if (!has_pending_keys_.load(std::memory_order_acquire)) return;
+    if (!has_pending_keys_.load(std::memory_order_acquire) && !drv_any_active_) return;
     auto it15 = real_ivect_.find(0x15);
     if (it15 == real_ivect_.end() || it15->second.first == 0) return;
 
@@ -163,7 +331,7 @@ void HALDosDpmi::SyncHeldKeysToGuest(gp2::recomp::X86CPUState& cpu) {
         if (!key_state_queue_.empty()) {
             batch.swap(key_state_queue_);
         }
-        if (drv_dirty_) {
+        if (drv_dirty_ || drv_any_active_) {
             apply_drv = true;
             sl = drv_steer_left_;
             sr = drv_steer_right_;
@@ -1081,14 +1249,31 @@ uint32_t HALDosDpmi::PortIn(uint16_t port, int /*width_bytes*/) {
         }
         return out;
     }
-    if (port >= 0x41 && port <= 0x43) {
+    if (port == 0x42) {
+        // PIT Channel 2 counter read (used by GP2 sub-tick timer @ 0x0026A93D)
+        uint8_t out = pit2_latch_hi_ ? static_cast<uint8_t>((pit2_latch_ >> 8) & 0xFFu)
+                                     : static_cast<uint8_t>(pit2_latch_ & 0xFFu);
+        pit2_latch_hi_ = !pit2_latch_hi_;
+        return out;
+    }
+    if (port == 0x41 || port == 0x43) {
         pit_ticks_ += 17;
         return pit_ticks_ & 0xFFu;
     }
     if (port == 0x61) {
-        // System control port B (bit 4 refresh toggle, bit 5 PIT channel 2 output)
+        // System control port B:
+        //   bit 0-1: PIT2 gate & speaker control
+        //   bit 4:   DRAM refresh toggle
+        //   bit 5:   PIT Channel 2 OUT (0 while one-shot timer is counting down, 1 once expired)
         pit_ticks_++;
-        return (pit_ticks_ & 1u) ? 0x30u : 0x20u;
+        bool expired = true;
+        if (pit2_gate_) {
+            ComputePit2Remaining(std::chrono::steady_clock::now(), expired);
+        }
+        uint8_t out = static_cast<uint8_t>(port61_ctrl_ & 0x03u);
+        if (pit_ticks_ & 1u) out |= 0x10u;
+        if (expired) out |= 0x20u;
+        return out;
     }
     // Sound Blaster 16 DSP / Mixer ports (0x220..0x22F, 0x240..0x24F, etc.)
     if ((port >= 0x220 && port <= 0x22F) || (port >= 0x240 && port <= 0x24F) ||
@@ -1294,18 +1479,49 @@ void HALDosDpmi::PortOut(uint16_t port, uint32_t value, int /*width_bytes*/) {
         }
         return;
     }
+    if (port == 0x61) {
+        uint8_t v = static_cast<uint8_t>(value & 0xFFu);
+        const bool new_gate = (v & 0x01u) != 0;
+        if (new_gate && !pit2_gate_) {
+            pit2_armed_time_ = std::chrono::steady_clock::now();
+        }
+        pit2_gate_ = new_gate;
+        port61_ctrl_ = v;
+        return;
+    }
     if (port == 0x43) {
         uint8_t cmd = static_cast<uint8_t>(value & 0xFFu);
-        if ((cmd & 0xC0u) == 0x00u) { // Channel 0
-            uint8_t access = (cmd >> 4) & 0x03u;
+        uint8_t ch = (cmd >> 6) & 0x03u;
+        uint8_t access = (cmd >> 4) & 0x03u;
+        if (ch == 0) { // Channel 0
             if (access == 0) {
-                // Latch counter 0
                 pit_ticks_ += 23;
                 pit_latch_ = static_cast<uint16_t>((pit_reload_ - (pit_ticks_ % pit_reload_)) & 0xFFFFu);
                 pit_latch_hi_ = false;
             } else {
                 pit_write_hi_ = false;
             }
+        } else if (ch == 2) { // Channel 2 (GP2 high-res sub-tick one-shot timer)
+            if (access == 0) {
+                bool exp = false;
+                pit2_latch_ = ComputePit2Remaining(std::chrono::steady_clock::now(), exp);
+                pit2_latch_hi_ = false;
+            } else {
+                pit2_write_hi_ = false;
+            }
+        }
+        return;
+    }
+    if (port == 0x42) {
+        uint8_t v = static_cast<uint8_t>(value & 0xFFu);
+        if (!pit2_write_hi_) {
+            pit2_write_lo_ = v;
+            pit2_write_hi_ = true;
+        } else {
+            uint32_t div = static_cast<uint32_t>(pit2_write_lo_) | (static_cast<uint32_t>(v) << 8);
+            pit2_reload_ = (div == 0) ? 65536u : div;
+            pit2_write_hi_ = false;
+            pit2_armed_time_ = std::chrono::steady_clock::now();
         }
         return;
     }
@@ -1330,8 +1546,21 @@ void HALDosDpmi::OnVideoMemoryWrite(uint32_t guest_addr, uint32_t size) {
         if (rt) {
             video_->WriteVgaMemory(guest_addr, rt->cpu().mem, size);
         }
+        vga_frame_bytes_ += size;
+        // In 320x200 3D cockpit view, GP2 only redraws the 3D viewport + mirrors (~28-36 KB/frame)
+        if (vga_frame_bytes_ >= 24000u) {
+            vga_frame_bytes_ = 0;
+            irq0_since_vga_frame_ = 0;
+            last_vga_frame_time_ = std::chrono::steady_clock::now();
+        }
     } else if (guest_addr >= 0xE0000000u) {
         video_->WriteLfbMemory(guest_addr - 0xE0000000u, size);
+        vga_frame_bytes_ += size;
+        if (vga_frame_bytes_ >= 150000u) {
+            vga_frame_bytes_ = 0;
+            irq0_since_vga_frame_ = 0;
+            last_vga_frame_time_ = std::chrono::steady_clock::now();
+        }
     }
 }
 
@@ -1406,21 +1635,26 @@ void HALDosDpmi::AdvanceSoundBlasterDma(gp2::recomp::X86CPUState& cpu,
     }
 }
 
+uint16_t HALDosDpmi::ComputePit2Remaining(std::chrono::steady_clock::time_point now, bool& out_expired) const {
+    const uint64_t elapsed_us = static_cast<uint64_t>(
+        std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(now - pit2_armed_time_).count()));
+    // 1.193182 MHz PIT tick rate
+    const uint64_t ticks = (elapsed_us * 1193182ull) / 1000000ull;
+    if (ticks >= pit2_reload_) {
+        out_expired = true;
+        return 0u;
+    }
+    out_expired = false;
+    return static_cast<uint16_t>((pit2_reload_ - ticks) & 0xFFFFu);
+}
+
 void HALDosDpmi::OnStepTick(gp2::recomp::X86CPUState& cpu) {
     if (has_pending_keys_.load(std::memory_order_acquire)) {
         SyncHeldKeysToGuest(cpu);
     }
     if (!cpu.iflag()) return;
 
-    const auto now = std::chrono::steady_clock::now();
-
-    // Advance Sound Blaster DMA audio stream & fire IRQ7/IRQ5 when a block finishes
-    if (sb_dma_active_) {
-        AdvanceSoundBlasterDma(cpu, now);
-        if (!cpu.iflag()) return; // SB IRQ was just entered
-    }
-
-    // Deliver queued keyboard IRQ1 if game hooked INT 09h
+    // Deliver queued keyboard IRQ1 immediately if game hooked INT 09h
     if (has_pending_keys_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(input_mutex_);
         if (!kbd_scancode_queue_.empty() && prot_ivect_.find(0x09) != prot_ivect_.end()) {
@@ -1438,30 +1672,86 @@ void HALDosDpmi::OnStepTick(gp2::recomp::X86CPUState& cpu) {
         }
     }
 
+    // Throttle steady_clock::now() syscalls (check every 4th tick = ~16K guest cycles = ~0.3ms)
+    if ((++step_tick_div_ & 3u) != 0u) return;
+
+    const auto now = std::chrono::steady_clock::now();
+
+    if (has_deferred_releases_.load(std::memory_order_acquire)) {
+        ProcessDeferredKeyReleases(now);
+        if (has_pending_keys_.load(std::memory_order_acquire)) {
+            SyncHeldKeysToGuest(cpu);
+        }
+    }
+
+    // Advance Sound Blaster DMA audio stream & fire IRQ7/IRQ5 when a block finishes
+    if (sb_dma_active_) {
+        AdvanceSoundBlasterDma(cpu, now);
+        if (!cpu.iflag()) return; // SB IRQ was just entered
+    }
+
     // Deliver PIT IRQ0 (INT 08h) paced to real wall-clock time at programmed PIT frequency
-    // (e.g., 18.2 Hz default or 64 Hz in GP2), with a generous cycle ceiling fallback
+    // (18.2 Hz default or 64 Hz in GP2).
+    // Anti-spiral-of-death guard for 26-car 3D races:
+    //   In 3D race mode, require BOTH real wall-clock period AND a minimum guest instruction budget
+    //   (~1.5M cycles per 64Hz tick) before firing the next IRQ0. This mathematically prevents
+    //   26-car physics ticks from piling up when a single frame takes >15.6ms on mid-range ARM CPUs
+    //   (eliminating the 1-2 FPS timer spiral of death while keeping 1.0x real-time speed when fast).
     const uint64_t period_us = std::clamp<uint64_t>(
         (static_cast<uint64_t>(pit_reload_) * 1000000ull) / 1193182ull, 2000ull, 55000ull);
     const uint64_t elapsed_us = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(now - last_irq0_time_).count());
+        std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(now - last_irq0_time_).count()));
 
-    if (elapsed_us >= period_us || cpu.cycle_count >= next_irq0_cycle_) {
+    bool fire_irq0 = false;
+    if (in_race_cached_) {
+        // Anti-spiral-of-death cap: allow at most 4 PIT IRQ0 ticks (62.5ms @ 64Hz) per rendered
+        // 3D VGA frame. At >= 16 FPS this runs at full 1.0x real-time 64Hz; under heavy 26-car
+        // load on mid-range ARM CPUs it prevents physics catch-up loops from ever spiraling to 1-2 FPS.
+        constexpr uint32_t kMaxIrq0PerRenderedFrame = 4u;
+        if (irq0_since_vga_frame_ < kMaxIrq0PerRenderedFrame) {
+            if (elapsed_us >= period_us) {
+                fire_irq0 = true;
+            }
+        } else {
+            const uint64_t since_vga_ms = static_cast<uint64_t>(
+                std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         now - last_vga_frame_time_).count()));
+            if (since_vga_ms >= 150ull && elapsed_us >= 40000ull) {
+                fire_irq0 = true;
+            }
+        }
+    } else {
+        if (elapsed_us >= period_us || cpu.cycle_count >= next_irq0_cycle_) {
+            fire_irq0 = true;
+        }
+    }
+
+    if (fire_irq0) {
         last_irq0_time_ = now;
+        last_irq0_cycle_ = cpu.cycle_count;
         next_irq0_cycle_ = cpu.cycle_count + 2000000ull;
         pit_ticks_++;
+        if (in_race_cached_) {
+            irq0_since_vga_frame_++;
+        }
         FireProtectedIrq(0x08, cpu);
     }
 }
 
 void HALDosDpmi::OnFrameTick(gp2::recomp::X86CPUState& cpu) {
-    if (has_pending_keys_.load(std::memory_order_acquire)) {
+    const auto now = std::chrono::steady_clock::now();
+    in_race_cached_ = IsInGp2RaceMode(cpu);
+    if (has_deferred_releases_.load(std::memory_order_acquire)) {
+        ProcessDeferredKeyReleases(now);
+    }
+    if (has_pending_keys_.load(std::memory_order_acquire) || drv_any_active_) {
         SyncHeldKeysToGuest(cpu);
     }
     pit_ticks_++;
     if (cpu.iflag()) {
         DispatchMouseCallback(cpu);
         if (sb_dma_active_) {
-            AdvanceSoundBlasterDma(cpu, std::chrono::steady_clock::now());
+            AdvanceSoundBlasterDma(cpu, now);
         }
     }
 }

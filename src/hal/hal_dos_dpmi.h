@@ -6,6 +6,7 @@
 #include "../byoa/byoa_loader.h"
 #include "../recomp/x86_cpu.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -69,7 +70,10 @@ private:
     void DispatchMouseCallback(gp2::recomp::X86CPUState& cpu);
     void AdvanceSoundBlasterDma(gp2::recomp::X86CPUState& cpu,
                                 std::chrono::steady_clock::time_point now);
+    void ProcessDeferredKeyReleases(std::chrono::steady_clock::time_point now);
     void SyncHeldKeysToGuest(gp2::recomp::X86CPUState& cpu);
+    uint16_t ComputePit2Remaining(std::chrono::steady_clock::time_point now, bool& out_expired) const;
+    static bool NeedsMinHoldScancode(uint8_t sc);
     static constexpr uint32_t DefaultIvtStubAddr(uint8_t vec) { return 0x00000800u + static_cast<uint32_t>(vec) * 8u; }
 
     uint32_t AllocGuestLinear(uint32_t size);
@@ -99,9 +103,16 @@ private:
     std::vector<std::string> find_results_;
     size_t find_index_ = 0;
 
-    // Input & timer state
+    // Input & minimum key-hold state (>= 115ms for D-pad, ENTER, BACK/ESC so GP2 ~16Hz poll never drops taps)
+    struct KeyHoldState {
+        bool physical_down = false;
+        bool virtual_down = false;
+        std::chrono::steady_clock::time_point min_release_time{};
+    };
     std::mutex input_mutex_;
     std::atomic<bool> has_pending_keys_{false};
+    std::atomic<bool> has_deferred_releases_{false};
+    std::array<KeyHoldState, 128> key_holds_{};
     std::deque<KeyEvent> key_queue_;
     std::deque<uint8_t> kbd_scancode_queue_;
     struct PendingKeyState {
@@ -110,6 +121,7 @@ private:
         bool allow_menu_latch = true;
     };
     std::deque<PendingKeyState> key_state_queue_;
+
     // Resolved driving control state (cleanly isolated from menu/pit latches and camera arrows)
     bool drv_steer_left_ = false;
     bool drv_steer_right_ = false;
@@ -117,7 +129,13 @@ private:
     bool drv_brake_ = false;
     bool drv_gear_up_ = false;
     bool drv_gear_down_ = false;
+    bool drv_gear_up_phys_ = false;
+    bool drv_gear_down_phys_ = false;
+    std::chrono::steady_clock::time_point drv_gear_up_min_rel_{};
+    std::chrono::steady_clock::time_point drv_gear_down_min_rel_{};
     bool drv_dirty_ = false;
+    bool drv_any_active_ = false;
+
     // Analog Gameport 0x201 axis discharge counters
     int joy_x_ticks_ = 0;
     int joy_y_ticks_ = 0;
@@ -133,14 +151,32 @@ private:
     uint32_t gp2_prev_si_addr_ = 0;
     uint32_t gp2_prev_di_addr_ = 0;
     bool in_mouse_cb_ = false;
+
+    // PIT Channel 0 & Channel 2 (GP2 uses PIT0 @ 64Hz + PIT2 one-shot for sub-tick timing)
     uint32_t pit_ticks_ = 0;
     uint32_t pit_reload_ = 65536;
     uint16_t pit_latch_ = 0;
     bool pit_latch_hi_ = false;
     bool pit_write_hi_ = false;
     uint8_t pit_write_lo_ = 0;
+
+    uint32_t pit2_reload_ = 0x48D2u;
+    uint16_t pit2_latch_ = 0;
+    bool pit2_latch_hi_ = false;
+    bool pit2_write_hi_ = false;
+    uint8_t pit2_write_lo_ = 0;
+    bool pit2_gate_ = false;
+    uint8_t port61_ctrl_ = 0;
+    std::chrono::steady_clock::time_point pit2_armed_time_{};
+
+    uint64_t last_irq0_cycle_ = 0;
     uint64_t next_irq0_cycle_ = 0;
+    uint32_t step_tick_div_ = 0;
+    uint32_t irq0_since_vga_frame_ = 0;
+    uint32_t vga_frame_bytes_ = 0;
+    bool in_race_cached_ = false;
     std::chrono::steady_clock::time_point last_irq0_time_{};
+    std::chrono::steady_clock::time_point last_vga_frame_time_{};
     uint8_t kbd_last_scancode_ = 0;
     std::string current_dos_dir_;
 
