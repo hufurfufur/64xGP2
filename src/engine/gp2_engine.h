@@ -15,7 +15,7 @@ namespace gp2::engine {
 struct EngineConfig {
     std::string byoa_dir;
     std::string save_dir;
-    uint32_t cpu_cycles_per_frame = 120000;
+    uint32_t cpu_cycles_per_frame = 4000000;
 };
 
 class GP2Engine {
@@ -26,13 +26,17 @@ public:
     void Shutdown();
 
     bool is_running() const { return initialized_ && !runtime_.cpu().halted; }
+    bool is_in_race_mode() const;
 
     gp2::hal::HALDosDpmi& hal() { return hal_; }
+    gp2::hal::HALVideo& video() { return video_; }
+    const gp2::hal::HALAudio& audio() const { return audio_; }
     gp2::byoa::BYOALoader& byoa() { return byoa_; }
     const gp2::recomp::LELoadedImage& image() const { return image_; }
 
 private:
     bool initialized_ = false;
+    bool seen_menu_mode_ = false;
     EngineConfig config_;
     gp2::byoa::BYOALoader byoa_;
     gp2::recomp::LELoadedImage image_;

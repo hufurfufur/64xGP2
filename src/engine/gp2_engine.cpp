@@ -28,6 +28,7 @@ bool GP2Engine::Boot(const EngineConfig& config, SDL_Renderer* renderer, std::st
     runtime_.cpu().vesa_lfb_size = video_.vesa_lfb_size();
 
     initialized_ = true;
+    seen_menu_mode_ = false;
     return true;
 }
 
@@ -37,20 +38,24 @@ bool GP2Engine::StepFrame(SDL_Renderer* renderer, int render_w, int render_h) {
     }
 
     const auto start = std::chrono::steady_clock::now();
-    constexpr uint32_t kChunk = 20000;
+    constexpr uint32_t kChunk = 100000;
     uint32_t executed = 0;
     while (executed < config_.cpu_cycles_per_frame && !runtime_.cpu().halted) {
         uint32_t slice = std::min(kChunk, config_.cpu_cycles_per_frame - executed);
-        runtime_.RunSlice(slice);
+        runtime_.RunSlice(slice, /*call_frame_tick=*/false);
         executed += slice;
-        if (executed >= 30000) {
-            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::steady_clock::now() - start)
-                                  .count();
-            if (elapsed_ms >= 14) {
-                break;
-            }
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+        if (elapsed_ms >= 14) {
+            break;
         }
+    }
+    hal_.OnFrameTick(runtime_.cpu());
+
+    if (video_.mode_kind() == gp2::hal::VideoModeKind::Vesa640x480 ||
+        video_.mode_kind() == gp2::hal::VideoModeKind::Vesa800x600) {
+        seen_menu_mode_ = true;
     }
 
     if (renderer) {
@@ -60,6 +65,11 @@ bool GP2Engine::StepFrame(SDL_Renderer* renderer, int render_w, int render_h) {
         SDL_RenderPresent(renderer);
     }
     return !runtime_.cpu().halted;
+}
+
+bool GP2Engine::is_in_race_mode() const {
+    if (!initialized_ || !seen_menu_mode_) return false;
+    return video_.mode_kind() == gp2::hal::VideoModeKind::VgaMode13h;
 }
 
 void GP2Engine::OnRenderDeviceReset() {

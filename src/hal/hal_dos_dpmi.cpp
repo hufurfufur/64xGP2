@@ -29,7 +29,13 @@ bool HALDosDpmi::Initialize(const gp2::byoa::BYOALoader& byoa, HALVideo* video, 
     mouse_cb_mask_ = 0;
     mouse_cb_cs_ = 0;
     mouse_cb_eip_ = 0;
+    gp2_cursor_x_addr_ = 0;
+    gp2_cursor_y_addr_ = 0;
+    gp2_prev_si_addr_ = 0;
+    gp2_prev_di_addr_ = 0;
     in_mouse_cb_ = false;
+    key_state_queue_.clear();
+    has_pending_keys_.store(false, std::memory_order_relaxed);
     pit_ticks_ = 0;
     pit_reload_ = 65536;
     pit_latch_ = 0;
@@ -37,16 +43,36 @@ bool HALDosDpmi::Initialize(const gp2::byoa::BYOALoader& byoa, HALVideo* video, 
     pit_write_hi_ = false;
     pit_write_lo_ = 0;
     next_irq0_cycle_ = 10000;
+    last_irq0_time_ = std::chrono::steady_clock::now();
     kbd_last_scancode_ = 0;
     current_dos_dir_.clear();
+    std::memset(dma_base_addr_, 0, sizeof(dma_base_addr_));
+    std::memset(dma_base_count_, 0, sizeof(dma_base_count_));
+    std::memset(dma_page_, 0, sizeof(dma_page_));
+    std::memset(dma_mode_, 0, sizeof(dma_mode_));
+    dma_mask_ = 0x0Fu;
+    dma_flipflop_ = false;
+    dma_pos_ = 0;
     sb_read_queue_.clear();
     sb_reset_state_ = 0;
     sb_mixer_index_ = 0;
     std::memset(sb_mixer_regs_, 0, sizeof(sb_mixer_regs_));
-    sb_mixer_regs_[0x80] = 0x02; // IRQ 5
+    sb_mixer_regs_[0x80] = 0x04; // IRQ 7 (bit 2)
     sb_mixer_regs_[0x81] = 0x22; // DMA 1 & 5
     sb_cmd_ = 0;
     sb_cmd_params_left_ = 0;
+    sb_cmd_param_idx_ = 0;
+    sb_byte_rate_ = 22050;
+    sb_block_size_ = 4096;
+    sb_block_progress_ = 0;
+    sb_dma_active_ = false;
+    sb_dma_autoinit_ = false;
+    sb_dma_16bit_ = false;
+    sb_dma_stereo_ = false;
+    sb_direct_rate_ = false;
+    sb_irq_pending_ = false;
+    last_dma_cycle_ = 0;
+    last_dma_time_ = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -58,12 +84,68 @@ void HALDosDpmi::Shutdown() {
 }
 
 void HALDosDpmi::PushKey(uint8_t ascii, uint8_t scancode) {
+    SetKeyState(ascii, scancode, true);
+    SetKeyState(0, scancode, false);
+}
+
+void HALDosDpmi::SetKeyState(uint8_t ascii, uint8_t scancode, bool pressed) {
     std::lock_guard<std::mutex> lk(input_mutex_);
-    key_queue_.push_back(KeyEvent{ascii, scancode});
+    if (pressed && (ascii != 0 || scancode != 0)) {
+        key_queue_.push_back(KeyEvent{ascii, scancode});
+    }
     if (scancode != 0) {
-        kbd_scancode_queue_.push_back(scancode);
-        kbd_scancode_queue_.push_back(static_cast<uint8_t>(scancode | 0x80u)); // key release
-        kbd_last_scancode_ = scancode;
+        uint8_t raw = pressed ? static_cast<uint8_t>(scancode & 0x7Fu)
+                              : static_cast<uint8_t>((scancode & 0x7Fu) | 0x80u);
+        kbd_scancode_queue_.push_back(raw);
+        key_state_queue_.push_back(PendingKeyState{static_cast<uint8_t>(scancode & 0x7Fu), pressed});
+        kbd_last_scancode_ = raw;
+        has_pending_keys_.store(true, std::memory_order_release);
+    }
+}
+
+void HALDosDpmi::SyncHeldKeysToGuest(gp2::recomp::X86CPUState& cpu) {
+    if (!has_pending_keys_.load(std::memory_order_acquire)) return;
+    auto it15 = real_ivect_.find(0x15);
+    if (it15 == real_ivect_.end() || it15->second.first == 0) return;
+
+    std::deque<PendingKeyState> batch;
+    {
+        std::lock_guard<std::mutex> lk(input_mutex_);
+        if (key_state_queue_.empty()) {
+            if (kbd_scancode_queue_.empty()) {
+                has_pending_keys_.store(false, std::memory_order_relaxed);
+            }
+            return;
+        }
+        batch.swap(key_state_queue_);
+        if (kbd_scancode_queue_.empty()) {
+            has_pending_keys_.store(false, std::memory_order_relaxed);
+        }
+    }
+
+    const uint32_t kb_base = static_cast<uint32_t>(it15->second.first) << 4;
+    for (const auto& ev : batch) {
+        const uint8_t sc = ev.scancode & 0x7Fu;
+        const uint32_t byte_addr = kb_base + (sc >> 3);
+        const uint8_t bit = static_cast<uint8_t>(1u << (sc & 7));
+        uint8_t cur = cpu.read8(byte_addr);
+        if (ev.pressed) cur |= bit;
+        else cur &= static_cast<uint8_t>(~bit);
+        cpu.write8(byte_addr, cur);
+
+        // Mirror GP2 OBJ#2 INT 15h latch for Space(0x39), Enter(0x1C), Esc(0x01)
+        if ((sc == 0x39 || sc == 0x1C || sc == 0x01) && cpu.read8(kb_base + 0x11u) != 0) {
+            if (ev.pressed) {
+                if (cpu.read8(kb_base + 0x12u) != 0xFFu) {
+                    cpu.write8(kb_base + 0x12u, 0xFFu);
+                    cpu.write8(kb_base + 0x13u, sc);
+                }
+            } else {
+                if (cpu.read8(kb_base + 0x12u) != 0 && cpu.read8(kb_base + 0x13u) == sc) {
+                    cpu.write8(kb_base + 0x14u, 0xFFu);
+                }
+            }
+        }
     }
 }
 
@@ -737,6 +819,27 @@ void HALDosDpmi::HandleInt33(gp2::recomp::X86CPUState& cpu) {
             mouse_cb_mask_ = cpu.reg16(1);
             mouse_cb_cs_ = cpu.seg[0];
             mouse_cb_eip_ = cpu.edx();
+            gp2_cursor_x_addr_ = 0;
+            gp2_cursor_y_addr_ = 0;
+            gp2_prev_si_addr_ = 0;
+            gp2_prev_di_addr_ = 0;
+            if (mouse_cb_eip_ != 0) {
+                uint32_t cb = ResolveSelectorBase(mouse_cb_cs_) + mouse_cb_eip_;
+                for (uint32_t off = 0; off < 0xA0u; ++off) {
+                    uint8_t b0 = cpu.read8(cb + off);
+                    uint8_t b1 = cpu.read8(cb + off + 1u);
+                    uint8_t b2 = cpu.read8(cb + off + 2u);
+                    if (b0 == 0x66 && b1 == 0x89 && b2 == 0x35 && gp2_prev_si_addr_ == 0) {
+                        gp2_prev_si_addr_ = cpu.read32(cb + off + 3u);
+                    } else if (b0 == 0x66 && b1 == 0x89 && b2 == 0x3D && gp2_prev_di_addr_ == 0) {
+                        gp2_prev_di_addr_ = cpu.read32(cb + off + 3u);
+                    } else if (b0 == 0x03 && b1 == 0x05 && gp2_cursor_x_addr_ == 0) {
+                        gp2_cursor_x_addr_ = cpu.read32(cb + off + 2u);
+                    } else if (b0 == 0x03 && b1 == 0x15 && gp2_cursor_y_addr_ == 0) {
+                        gp2_cursor_y_addr_ = cpu.read32(cb + off + 2u);
+                    }
+                }
+            }
             break;
         case 0x0024: // Get mouse driver version & type
             cpu.set_reg16(3, 0x0800u); // v8.00
@@ -789,8 +892,17 @@ void HALDosDpmi::DispatchMouseCallback(gp2::recomp::X86CPUState& cpu) {
     cpu.ebx() = cur_btn;
     cpu.ecx() = static_cast<uint32_t>(cur_x);
     cpu.edx() = static_cast<uint32_t>(cur_y);
-    cpu.esi() = static_cast<uint32_t>(cur_x);
-    cpu.edi() = static_cast<uint32_t>(cur_y);
+    if (gp2_cursor_x_addr_ != 0 && gp2_cursor_y_addr_ != 0 &&
+        gp2_prev_si_addr_ != 0 && gp2_prev_di_addr_ != 0) {
+        // Direct 1:1 cursor sync: snap GP2 cursor directly to touched pixel and pass zero relative delta
+        cpu.write32(gp2_cursor_x_addr_, static_cast<uint32_t>(std::clamp(cur_x, 0, 638)));
+        cpu.write32(gp2_cursor_y_addr_, static_cast<uint32_t>(std::clamp(cur_y, 0, 478)));
+        cpu.esi() = cpu.read16(gp2_prev_si_addr_);
+        cpu.edi() = cpu.read16(gp2_prev_di_addr_);
+    } else {
+        cpu.esi() = static_cast<uint32_t>(cur_x);
+        cpu.edi() = static_cast<uint32_t>(cur_y);
+    }
     cpu.set_flag(gp2::recomp::FLAG_IF, false);
     cpu.seg[1] = mouse_cb_cs_;
     cpu.seg_base[1] = ResolveSelectorBase(mouse_cb_cs_);
@@ -812,6 +924,20 @@ void HALDosDpmi::DispatchMouseCallback(gp2::recomp::X86CPUState& cpu) {
 uint32_t HALDosDpmi::PortIn(uint16_t port, int /*width_bytes*/) {
     if (port >= 0x3C0 && port <= 0x3DF && video_) {
         return video_->InPort(port);
+    }
+    // 8237 DMA1 current address & count ports (channels 0..3: 0x00..0x07)
+    if (port <= 0x07) {
+        int ch = port >> 1;
+        bool is_count = (port & 1) != 0;
+        uint32_t total = static_cast<uint32_t>(dma_base_count_[ch]) + 1u;
+        uint32_t pos = (ch == 1 && sb_dma_active_ && total > 0) ? (dma_pos_ % total) : 0u;
+        uint16_t val = is_count
+            ? static_cast<uint16_t>((total > 0 ? (total - 1u - pos) : 0u) & 0xFFFFu)
+            : static_cast<uint16_t>((dma_base_addr_[ch] + pos) & 0xFFFFu);
+        uint8_t out = dma_flipflop_ ? static_cast<uint8_t>((val >> 8) & 0xFFu)
+                                    : static_cast<uint8_t>(val & 0xFFu);
+        dma_flipflop_ = !dma_flipflop_;
+        return out;
     }
     if (port == 0x201) {
         // Gameport Joystick: bits 4-7 buttons (active low), bits 0-3 axis discharge
@@ -864,8 +990,10 @@ uint32_t HALDosDpmi::PortIn(uint16_t port, int /*width_bytes*/) {
             case 0x0C: // DSP Write-Buffer Status (bit 7 = 0 -> ready)
                 return 0x00u;
             case 0x0E: // DSP Read-Buffer Status / 8-bit IRQ Ack (bit 7 = 1 if data available)
+                sb_irq_pending_ = false;
                 return sb_read_queue_.empty() ? 0x00u : 0x80u;
             case 0x0F: // 16-bit IRQ Ack
+                sb_irq_pending_ = false;
                 return 0x00u;
             default:
                 return 0x00u;
@@ -882,7 +1010,36 @@ void HALDosDpmi::PortOut(uint16_t port, uint32_t value, int /*width_bytes*/) {
         video_->OutPort(port, static_cast<uint8_t>(value & 0xFFu));
         return;
     }
-    // Sound Blaster 16 DSP / Mixer ports
+    // 8237 DMA1 controller (channels 0..3) & DMA page registers
+    if (port <= 0x0F) {
+        uint8_t v = static_cast<uint8_t>(value & 0xFFu);
+        if (port <= 0x07) {
+            int ch = port >> 1;
+            bool is_count = (port & 1) != 0;
+            uint16_t& reg = is_count ? dma_base_count_[ch] : dma_base_addr_[ch];
+            if (!dma_flipflop_) {
+                reg = static_cast<uint16_t>((reg & 0xFF00u) | v);
+            } else {
+                reg = static_cast<uint16_t>((reg & 0x00FFu) | (static_cast<uint16_t>(v) << 8));
+            }
+            dma_flipflop_ = !dma_flipflop_;
+        } else if (port == 0x0A) { // Single channel mask
+            uint8_t ch = v & 3u;
+            if (v & 4u) dma_mask_ |= static_cast<uint8_t>(1u << ch);
+            else dma_mask_ &= static_cast<uint8_t>(~(1u << ch));
+        } else if (port == 0x0B) { // Mode
+            dma_mode_[v & 3u] = v;
+        } else if (port == 0x0C) { // Clear byte pointer flip-flop
+            dma_flipflop_ = false;
+        }
+        return;
+    }
+    if (port == 0x87) { dma_page_[0] = static_cast<uint8_t>(value & 0xFFu); return; }
+    if (port == 0x83) { dma_page_[1] = static_cast<uint8_t>(value & 0xFFu); return; }
+    if (port == 0x81) { dma_page_[2] = static_cast<uint8_t>(value & 0xFFu); return; }
+    if (port == 0x82) { dma_page_[3] = static_cast<uint8_t>(value & 0xFFu); return; }
+
+    // Sound Blaster 16 / Pro DSP & Mixer ports
     if ((port >= 0x220 && port <= 0x22F) || (port >= 0x240 && port <= 0x24F) ||
         (port >= 0x260 && port <= 0x26F) || (port >= 0x280 && port <= 0x28F)) {
         uint16_t reg = port & 0x0Fu;
@@ -891,6 +1048,9 @@ void HALDosDpmi::PortOut(uint16_t port, uint32_t value, int /*width_bytes*/) {
             sb_mixer_index_ = v;
         } else if (reg == 0x05) {
             sb_mixer_regs_[sb_mixer_index_] = v;
+            if (sb_mixer_index_ == 0x0E) {
+                sb_dma_stereo_ = (v & 0x02u) != 0;
+            }
         } else if (reg == 0x06) { // DSP Reset
             if (v == 1) {
                 sb_reset_state_ = 1;
@@ -899,19 +1059,88 @@ void HALDosDpmi::PortOut(uint16_t port, uint32_t value, int /*width_bytes*/) {
                 sb_read_queue_.clear();
                 sb_read_queue_.push_back(0xAAu); // DSP reset OK
                 sb_cmd_params_left_ = 0;
+                sb_cmd_param_idx_ = 0;
+                sb_dma_active_ = false;
+                sb_irq_pending_ = false;
+                dma_pos_ = 0;
+                sb_block_progress_ = 0;
             }
         } else if (reg == 0x0C) { // DSP Command / Data
             if (sb_cmd_params_left_ > 0) {
+                if (sb_cmd_param_idx_ < 4) {
+                    sb_cmd_params_[sb_cmd_param_idx_++] = v;
+                }
                 sb_cmd_params_left_--;
-                if (sb_cmd_ == 0xE0) { // DSP Identification (invert byte)
-                    sb_read_queue_.push_back(static_cast<uint8_t>(~v));
+                if (sb_cmd_params_left_ == 0) {
+                    if (sb_cmd_ == 0xE0) { // DSP Identification (invert byte)
+                        sb_read_queue_.push_back(static_cast<uint8_t>(~v));
+                    } else if (sb_cmd_ == 0x40) { // Time constant
+                        uint32_t tc = sb_cmd_params_[0];
+                        sb_byte_rate_ = 1000000u / std::max<uint32_t>(1u, 256u - tc);
+                        sb_direct_rate_ = false;
+                    } else if (sb_cmd_ == 0x41 || sb_cmd_ == 0x42) { // SB16 direct sample rate (hi, lo)
+                        uint32_t hz = (static_cast<uint32_t>(sb_cmd_params_[0]) << 8) | sb_cmd_params_[1];
+                        if (hz >= 4000 && hz <= 48000) {
+                            sb_byte_rate_ = hz;
+                            sb_direct_rate_ = true;
+                        }
+                    } else if (sb_cmd_ == 0x48) { // Set DMA block size (lo, hi)
+                        sb_block_size_ = (static_cast<uint32_t>(sb_cmd_params_[0]) |
+                                          (static_cast<uint32_t>(sb_cmd_params_[1]) << 8)) + 1u;
+                    } else if (sb_cmd_ == 0x14) { // 8-bit single-cycle DMA
+                        sb_block_size_ = (static_cast<uint32_t>(sb_cmd_params_[0]) |
+                                          (static_cast<uint32_t>(sb_cmd_params_[1]) << 8)) + 1u;
+                        sb_dma_active_ = true;
+                        sb_dma_autoinit_ = false;
+                        sb_dma_16bit_ = false;
+                        sb_block_progress_ = 0;
+                        last_dma_time_ = std::chrono::steady_clock::now();
+                    } else if ((sb_cmd_ & 0xF0u) == 0xB0u || (sb_cmd_ & 0xF0u) == 0xC0u) {
+                        // SB16 16-bit (0xB0) or 8-bit (0xC0) DMA: mode, len_lo, len_hi
+                        sb_dma_16bit_ = ((sb_cmd_ & 0xF0u) == 0xB0u);
+                        sb_dma_autoinit_ = (sb_cmd_ & 0x04u) != 0;
+                        sb_dma_stereo_ = (sb_cmd_params_[0] & 0x20u) != 0;
+                        uint32_t samples = (static_cast<uint32_t>(sb_cmd_params_[1]) |
+                                            (static_cast<uint32_t>(sb_cmd_params_[2]) << 8)) + 1u;
+                        sb_block_size_ = samples * (sb_dma_16bit_ ? 2u : 1u);
+                        sb_dma_active_ = true;
+                        sb_block_progress_ = 0;
+                        last_dma_time_ = std::chrono::steady_clock::now();
+                    }
                 }
             } else {
                 sb_cmd_ = v;
+                sb_cmd_param_idx_ = 0;
                 switch (v) {
                     case 0xE1: // Get DSP version (SB16 4.05)
                         sb_read_queue_.push_back(0x04u);
                         sb_read_queue_.push_back(0x05u);
+                        break;
+                    case 0x1C: // 8-bit Auto-Init DMA
+                    case 0x90: // High-Speed 8-bit Auto-Init DMA
+                        sb_dma_active_ = true;
+                        sb_dma_autoinit_ = true;
+                        sb_dma_16bit_ = false;
+                        sb_block_progress_ = 0;
+                        last_dma_time_ = std::chrono::steady_clock::now();
+                        break;
+                    case 0x91: // High-Speed 8-bit Single-Cycle DMA
+                        sb_dma_active_ = true;
+                        sb_dma_autoinit_ = false;
+                        sb_dma_16bit_ = false;
+                        sb_block_progress_ = 0;
+                        last_dma_time_ = std::chrono::steady_clock::now();
+                        break;
+                    case 0xD0: // Pause 8-bit DMA
+                    case 0xD5: // Pause 16-bit DMA
+                    case 0xD9: // Exit 16-bit auto-init DMA
+                    case 0xDA: // Exit 8-bit auto-init DMA
+                        sb_dma_active_ = false;
+                        break;
+                    case 0xD4: // Continue 8-bit DMA
+                    case 0xD6: // Continue 16-bit DMA
+                        sb_dma_active_ = true;
+                        last_dma_time_ = std::chrono::steady_clock::now();
                         break;
                     case 0xE0: // DSP Identification (1 param)
                     case 0x40: // Set time constant (1 param)
@@ -998,37 +1227,117 @@ void HALDosDpmi::FireProtectedIrq(uint8_t vector, gp2::recomp::X86CPUState& cpu)
     }
 }
 
+void HALDosDpmi::AdvanceSoundBlasterDma(gp2::recomp::X86CPUState& cpu,
+                                        std::chrono::steady_clock::time_point now) {
+    if (!sb_dma_active_ || !audio_) return;
+
+    const uint32_t total_len = static_cast<uint32_t>(dma_base_count_[1]) + 1u;
+    const uint32_t phys_base = (static_cast<uint32_t>(dma_page_[1]) << 16) | dma_base_addr_[1];
+    if (total_len == 0 || phys_base + total_len > cpu.mem_size) return;
+
+    const bool stereo = sb_dma_stereo_ || ((sb_mixer_regs_[0x0E] & 0x02u) != 0);
+    const uint32_t bytes_per_frame = (sb_dma_16bit_ ? 2u : 1u) * (stereo ? 2u : 1u);
+    const uint32_t sample_rate = sb_direct_rate_
+        ? sb_byte_rate_
+        : std::max<uint32_t>(4000u, stereo ? (sb_byte_rate_ / 2u) : sb_byte_rate_);
+    const uint32_t effective_byte_rate = sample_rate * bytes_per_frame;
+
+    uint64_t elapsed_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(now - last_dma_time_).count());
+    if (elapsed_us < 2000u) return; // Batch >= 2 ms for low overhead
+    if (elapsed_us > 100000u) elapsed_us = 100000u; // Clamp after app pause
+    last_dma_time_ = now;
+
+    uint32_t nbytes = static_cast<uint32_t>((elapsed_us * effective_byte_rate) / 1000000ull);
+    nbytes &= ~(bytes_per_frame - 1u);
+    if (nbytes == 0) return;
+    if (nbytes > total_len) nbytes = total_len;
+
+    // Stream newly played PCM slice (handling wrap-around cleanly)
+    uint32_t rem = nbytes;
+    while (rem > 0) {
+        uint32_t pos = dma_pos_ % total_len;
+        uint32_t chunk = std::min(rem, total_len - pos);
+        audio_->PushDmaPcm(&cpu.mem[phys_base + pos], chunk, sample_rate, stereo, sb_dma_16bit_);
+        dma_pos_ = (pos + chunk) % total_len;
+        rem -= chunk;
+    }
+
+    sb_block_progress_ += nbytes;
+    const uint32_t block = std::max<uint32_t>(512u, sb_block_size_);
+    if (sb_block_progress_ >= block) {
+        sb_block_progress_ %= block;
+        if (!sb_dma_autoinit_) {
+            sb_dma_active_ = false;
+        }
+        sb_irq_pending_ = true;
+        if (cpu.iflag()) {
+            // Fire hooked SB IRQ: IRQ 7 (INT 0Fh) or IRQ 5 (INT 0Dh)
+            if (prot_ivect_.find(0x0F) != prot_ivect_.end()) {
+                FireProtectedIrq(0x0F, cpu);
+            } else if (prot_ivect_.find(0x0D) != prot_ivect_.end()) {
+                FireProtectedIrq(0x0D, cpu);
+            }
+        }
+    }
+}
+
 void HALDosDpmi::OnStepTick(gp2::recomp::X86CPUState& cpu) {
+    if (has_pending_keys_.load(std::memory_order_acquire)) {
+        SyncHeldKeysToGuest(cpu);
+    }
     if (!cpu.iflag()) return;
 
+    const auto now = std::chrono::steady_clock::now();
+
+    // Advance Sound Blaster DMA audio stream & fire IRQ7/IRQ5 when a block finishes
+    if (sb_dma_active_) {
+        AdvanceSoundBlasterDma(cpu, now);
+        if (!cpu.iflag()) return; // SB IRQ was just entered
+    }
+
     // Deliver queued keyboard IRQ1 if game hooked INT 09h
-    {
+    if (has_pending_keys_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(input_mutex_);
         if (!kbd_scancode_queue_.empty() && prot_ivect_.find(0x09) != prot_ivect_.end()) {
             kbd_last_scancode_ = kbd_scancode_queue_.front();
             kbd_scancode_queue_.pop_front();
+            if (kbd_scancode_queue_.empty() && key_state_queue_.empty()) {
+                has_pending_keys_.store(false, std::memory_order_relaxed);
+            }
             FireProtectedIrq(0x09, cpu);
             return;
         }
+        if (key_state_queue_.empty()) {
+            kbd_scancode_queue_.clear();
+            has_pending_keys_.store(false, std::memory_order_relaxed);
+        }
     }
 
-    // Deliver PIT IRQ0 (INT 08h) scaled by programmed PIT channel 0 divisor
-    if (cpu.cycle_count >= next_irq0_cycle_) {
-        // Base ~15,000 cycles for 18.2 Hz (divisor 65536), faster for smaller divisors
-        uint64_t interval = std::clamp<uint64_t>((static_cast<uint64_t>(pit_reload_) * 16000ull) / 65536ull, 2000ull, 25000ull);
-        next_irq0_cycle_ = cpu.cycle_count + interval;
+    // Deliver PIT IRQ0 (INT 08h) paced to real wall-clock time at programmed PIT frequency
+    // (e.g., 18.2 Hz default or 64 Hz in GP2), with a generous cycle ceiling fallback
+    const uint64_t period_us = std::clamp<uint64_t>(
+        (static_cast<uint64_t>(pit_reload_) * 1000000ull) / 1193182ull, 2000ull, 55000ull);
+    const uint64_t elapsed_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(now - last_irq0_time_).count());
+
+    if (elapsed_us >= period_us || cpu.cycle_count >= next_irq0_cycle_) {
+        last_irq0_time_ = now;
+        next_irq0_cycle_ = cpu.cycle_count + 2000000ull;
         pit_ticks_++;
         FireProtectedIrq(0x08, cpu);
     }
 }
 
 void HALDosDpmi::OnFrameTick(gp2::recomp::X86CPUState& cpu) {
+    if (has_pending_keys_.load(std::memory_order_acquire)) {
+        SyncHeldKeysToGuest(cpu);
+    }
     pit_ticks_++;
     if (cpu.iflag()) {
         DispatchMouseCallback(cpu);
-        if (cpu.cycle_count >= next_irq0_cycle_) {
-            next_irq0_cycle_ = cpu.cycle_count + 4000ull;
-            FireProtectedIrq(0x08, cpu);
+        if (sb_dma_active_) {
+            AdvanceSoundBlasterDma(cpu, std::chrono::steady_clock::now());
         }
     }
 }

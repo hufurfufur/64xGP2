@@ -6,6 +6,8 @@
 #include "../byoa/byoa_loader.h"
 #include "../recomp/x86_cpu.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -46,6 +48,7 @@ public:
     uint32_t ResolveSelectorBase(uint16_t selector) const override;
 
     void PushKey(uint8_t ascii, uint8_t scancode);
+    void SetKeyState(uint8_t ascii, uint8_t scancode, bool pressed);
     VirtualTouchState& touch_state() { return touch_; }
 
 private:
@@ -62,6 +65,9 @@ private:
 
     void FireProtectedIrq(uint8_t vector, gp2::recomp::X86CPUState& cpu);
     void DispatchMouseCallback(gp2::recomp::X86CPUState& cpu);
+    void AdvanceSoundBlasterDma(gp2::recomp::X86CPUState& cpu,
+                                std::chrono::steady_clock::time_point now);
+    void SyncHeldKeysToGuest(gp2::recomp::X86CPUState& cpu);
     static constexpr uint32_t DefaultIvtStubAddr(uint8_t vec) { return 0x00000800u + static_cast<uint32_t>(vec) * 8u; }
 
     uint32_t AllocGuestLinear(uint32_t size);
@@ -93,8 +99,14 @@ private:
 
     // Input & timer state
     std::mutex input_mutex_;
+    std::atomic<bool> has_pending_keys_{false};
     std::deque<KeyEvent> key_queue_;
     std::deque<uint8_t> kbd_scancode_queue_;
+    struct PendingKeyState {
+        uint8_t scancode = 0;
+        bool pressed = false;
+    };
+    std::deque<PendingKeyState> key_state_queue_;
     VirtualTouchState touch_{};
     int last_mouse_x_ = 320;
     int last_mouse_y_ = 240;
@@ -102,6 +114,10 @@ private:
     uint16_t mouse_cb_mask_ = 0;
     uint16_t mouse_cb_cs_ = 0;
     uint32_t mouse_cb_eip_ = 0;
+    uint32_t gp2_cursor_x_addr_ = 0;
+    uint32_t gp2_cursor_y_addr_ = 0;
+    uint32_t gp2_prev_si_addr_ = 0;
+    uint32_t gp2_prev_di_addr_ = 0;
     bool in_mouse_cb_ = false;
     uint32_t pit_ticks_ = 0;
     uint32_t pit_reload_ = 65536;
@@ -110,16 +126,38 @@ private:
     bool pit_write_hi_ = false;
     uint8_t pit_write_lo_ = 0;
     uint64_t next_irq0_cycle_ = 0;
+    std::chrono::steady_clock::time_point last_irq0_time_{};
     uint8_t kbd_last_scancode_ = 0;
     std::string current_dos_dir_;
 
-    // Sound Blaster DSP emulation state (for HMI SOS hmidrv.386)
+    // 8237 DMA controller (channels 0..3) + Sound Blaster Pro/16 DSP state
+    uint16_t dma_base_addr_[4]{};
+    uint16_t dma_base_count_[4]{};
+    uint8_t dma_page_[4]{};
+    uint8_t dma_mode_[4]{};
+    uint8_t dma_mask_ = 0x0Fu;
+    bool dma_flipflop_ = false;
+    uint32_t dma_pos_ = 0;
+
     std::deque<uint8_t> sb_read_queue_;
     uint8_t sb_reset_state_ = 0;
     uint8_t sb_mixer_index_ = 0;
     uint8_t sb_mixer_regs_[256]{};
     uint8_t sb_cmd_ = 0;
     int sb_cmd_params_left_ = 0;
+    uint8_t sb_cmd_params_[4]{};
+    int sb_cmd_param_idx_ = 0;
+    uint32_t sb_byte_rate_ = 22050;
+    uint32_t sb_block_size_ = 4096;
+    uint32_t sb_block_progress_ = 0;
+    bool sb_dma_active_ = false;
+    bool sb_dma_autoinit_ = false;
+    bool sb_dma_16bit_ = false;
+    bool sb_dma_stereo_ = false;
+    bool sb_direct_rate_ = false;
+    bool sb_irq_pending_ = false;
+    uint64_t last_dma_cycle_ = 0;
+    std::chrono::steady_clock::time_point last_dma_time_{};
 };
 
 } // namespace gp2::hal

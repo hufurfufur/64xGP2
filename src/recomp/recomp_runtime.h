@@ -26,7 +26,7 @@ public:
     void RegisterLiftedFunction(uint32_t entry_eip, LiftedFn fn);
 
     // Execute up to max_steps instructions/lifted calls; returns false when halted or exited
-    bool RunSlice(uint32_t max_steps);
+    bool RunSlice(uint32_t max_steps, bool call_frame_tick = true);
 
     // Execute a single x86-32 instruction at cpu.eip
     bool StepOne();

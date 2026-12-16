@@ -47,6 +47,12 @@ void MapWindowToGameCoords(int win_x, int win_y, int win_w, int win_h, int& out_
     out_y = std::clamp(((win_y - ry) * 480) / (rh > 0 ? rh : 1), 0, 479);
 }
 
+void MapNormalizedToGameCoords(float nx, float ny, int out_w, int out_h, int& out_x, int& out_y) {
+    int px = static_cast<int>(nx * static_cast<float>(out_w));
+    int py = static_cast<int>(ny * static_cast<float>(out_h));
+    MapWindowToGameCoords(px, py, out_w, out_h, out_x, out_y);
+}
+
 uint8_t SdlKeyToDosScancode(SDL_Keycode key, uint8_t& out_ascii) {
     out_ascii = 0;
     switch (key) {
@@ -110,10 +116,34 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeSendKey(JNIEnv* /*env*/, jobject
     }
 }
 
+JNIEXPORT void JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeSetKeyState(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                            jint ascii, jint scancode,
+                                                            jboolean pressed) {
+    if (auto* eng = g_engine_ptr.load()) {
+        eng->hal().SetKeyState(static_cast<uint8_t>(ascii), static_cast<uint8_t>(scancode),
+                               pressed == JNI_TRUE);
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeIsInRaceMode(JNIEnv* /*env*/, jobject /*thiz*/) {
+    if (auto* eng = g_engine_ptr.load()) {
+        return eng->is_in_race_mode() ? JNI_TRUE : JNI_FALSE;
+    }
+    return JNI_FALSE;
+}
+
 } // extern "C"
 #endif
 
 int main(int argc, char* argv[]) {
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+#ifdef __ANDROID__
+    // Handle raw normalized SDL_FINGER* coordinates directly (immune to Android status bar & DPI)
+    SDL_SetHint(SDL_HINT_ANDROID_SEPARATE_MOUSE_AND_TOUCH, "1");
+#endif
+
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
         GP2_LOG("SDL_Init failed: %s", SDL_GetError());
         return 1;
@@ -147,10 +177,15 @@ int main(int argc, char* argv[]) {
         cfg.save_dir = cfg.byoa_dir;
     }
 
+#ifdef __ANDROID__
+    Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI;
+#else
+    Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+#endif
     SDL_Window* window = SDL_CreateWindow("Grand Prix 2 (BYOA Static Recomp ARM64)",
                                           SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                          1280, 720,
-                                          SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                                          1920, 1080,
+                                          win_flags);
     if (!window) {
         GP2_LOG("SDL_CreateWindow failed: %s", SDL_GetError());
         SDL_Quit();
@@ -188,20 +223,31 @@ int main(int argc, char* argv[]) {
                 running = false;
             } else if (ev.type == SDL_RENDER_TARGETS_RESET || ev.type == SDL_RENDER_DEVICE_RESET) {
                 engine.OnRenderDeviceReset();
-            } else if (ev.type == SDL_KEYDOWN) {
+            } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
                 uint8_t ascii = 0;
                 uint8_t sc = SdlKeyToDosScancode(ev.key.keysym.sym, ascii);
                 if (sc != 0 || ascii != 0) {
-                    engine.hal().PushKey(ascii, sc);
+                    engine.hal().SetKeyState(ascii, sc, ev.type == SDL_KEYDOWN);
+                }
+            } else if (ev.type == SDL_FINGERDOWN || ev.type == SDL_FINGERMOTION || ev.type == SDL_FINGERUP) {
+                int out_w = 1920, out_h = 1080;
+                SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+                MapNormalizedToGameCoords(ev.tfinger.x, ev.tfinger.y, out_w, out_h,
+                                          engine.hal().touch_state().mouse_x,
+                                          engine.hal().touch_state().mouse_y);
+                if (ev.type == SDL_FINGERDOWN) {
+                    engine.hal().touch_state().mouse_buttons |= 1u;
+                } else if (ev.type == SDL_FINGERUP) {
+                    engine.hal().touch_state().mouse_buttons &= ~1u;
                 }
             } else if (ev.type == SDL_MOUSEMOTION) {
-                int w = 1280, h = 720;
+                int w = 1920, h = 1080;
                 SDL_GetWindowSize(window, &w, &h);
                 MapWindowToGameCoords(ev.motion.x, ev.motion.y, w, h,
                                       engine.hal().touch_state().mouse_x,
                                       engine.hal().touch_state().mouse_y);
             } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
-                int w = 1280, h = 720;
+                int w = 1920, h = 1080;
                 SDL_GetWindowSize(window, &w, &h);
                 MapWindowToGameCoords(ev.button.x, ev.button.y, w, h,
                                       engine.hal().touch_state().mouse_x,

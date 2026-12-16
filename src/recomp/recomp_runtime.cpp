@@ -11,22 +11,38 @@ thread_local RecompRuntime* RecompRuntime::s_current_ = nullptr;
 
 namespace {
 
+static constexpr uint8_t kParityEven[256] = {
+    1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1,0,1,1,0,1,0,0,1,1,0,0,1,0,1,1,0,
+    0,1,1,0,1,0,0,1,1,0,0,1,0,1,1,0,1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1,
+    0,1,1,0,1,0,0,1,1,0,0,1,0,1,1,0,1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1,
+    1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1,0,1,1,0,1,0,0,1,1,0,0,1,0,1,1,0,
+    0,1,1,0,1,0,0,1,1,0,0,1,0,1,1,0,1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1,
+    1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1,0,1,1,0,1,0,0,1,1,0,0,1,0,1,1,0,
+    1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1,0,1,1,0,1,0,0,1,1,0,0,1,0,1,1,0,
+    0,1,1,0,1,0,0,1,1,0,0,1,0,1,1,0,1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1
+};
+
 inline bool ParityEven(uint8_t v) {
-    v ^= v >> 4;
-    v ^= v >> 2;
-    v ^= v >> 1;
-    return (v & 1u) == 0;
+    return kParityEven[v] != 0;
 }
+
+static constexpr bool IsPrefixByte(uint8_t p) {
+    return p == 0x66 || p == 0x67 || p == 0xF3 || p == 0xF2 || p == 0xF0 ||
+           p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65;
+}
+
+static constexpr uint32_t kLogicFlagsMask = FLAG_CF | FLAG_OF | FLAG_ZF | FLAG_SF | FLAG_PF;
+static constexpr uint32_t kArithFlagsMask = FLAG_CF | FLAG_OF | FLAG_ZF | FLAG_SF | FLAG_PF | FLAG_AF;
 
 inline void SetFlagsLogic(X86CPUState& cpu, uint32_t res, int bits) {
     uint32_t mask = (bits == 32) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
     uint32_t sign = 1u << (bits - 1);
     res &= mask;
-    cpu.set_flag(FLAG_CF, false);
-    cpu.set_flag(FLAG_OF, false);
-    cpu.set_flag(FLAG_ZF, res == 0);
-    cpu.set_flag(FLAG_SF, (res & sign) != 0);
-    cpu.set_flag(FLAG_PF, ParityEven(static_cast<uint8_t>(res & 0xFFu)));
+    uint32_t f = cpu.eflags & ~kLogicFlagsMask;
+    if (res == 0) f |= FLAG_ZF;
+    if (res & sign) f |= FLAG_SF;
+    if (kParityEven[res & 0xFFu]) f |= FLAG_PF;
+    cpu.eflags = f;
 }
 
 inline uint32_t AddWithFlags(X86CPUState& cpu, uint32_t a, uint32_t b, uint32_t carry_in, int bits) {
@@ -37,12 +53,14 @@ inline uint32_t AddWithFlags(X86CPUState& cpu, uint32_t a, uint32_t b, uint32_t 
     uint64_t sum = ua + ub + carry_in;
     uint64_t res = sum & mask;
 
-    cpu.set_flag(FLAG_CF, sum > mask);
-    cpu.set_flag(FLAG_ZF, res == 0);
-    cpu.set_flag(FLAG_SF, (res & sign) != 0);
-    cpu.set_flag(FLAG_PF, ParityEven(static_cast<uint8_t>(res & 0xFFu)));
-    cpu.set_flag(FLAG_AF, ((ua ^ ub ^ res) & 0x10u) != 0);
-    cpu.set_flag(FLAG_OF, (((ua ^ res) & (ub ^ res)) & sign) != 0);
+    uint32_t f = cpu.eflags & ~kArithFlagsMask;
+    if (sum > mask) f |= FLAG_CF;
+    if (res == 0) f |= FLAG_ZF;
+    if (res & sign) f |= FLAG_SF;
+    if (kParityEven[res & 0xFFu]) f |= FLAG_PF;
+    if ((ua ^ ub ^ res) & 0x10u) f |= FLAG_AF;
+    if (((ua ^ res) & (ub ^ res)) & sign) f |= FLAG_OF;
+    cpu.eflags = f;
     return static_cast<uint32_t>(res);
 }
 
@@ -54,12 +72,14 @@ inline uint32_t SubWithFlags(X86CPUState& cpu, uint32_t a, uint32_t b, uint32_t 
     uint64_t diff = ua - ub - borrow_in;
     uint64_t res = diff & mask;
 
-    cpu.set_flag(FLAG_CF, ua < ub + borrow_in);
-    cpu.set_flag(FLAG_ZF, res == 0);
-    cpu.set_flag(FLAG_SF, (res & sign) != 0);
-    cpu.set_flag(FLAG_PF, ParityEven(static_cast<uint8_t>(res & 0xFFu)));
-    cpu.set_flag(FLAG_AF, ((ua ^ ub ^ res) & 0x10u) != 0);
-    cpu.set_flag(FLAG_OF, (((ua ^ ub) & (ua ^ res)) & sign) != 0);
+    uint32_t f = cpu.eflags & ~kArithFlagsMask;
+    if (ua < ub + borrow_in) f |= FLAG_CF;
+    if (res == 0) f |= FLAG_ZF;
+    if (res & sign) f |= FLAG_SF;
+    if (kParityEven[res & 0xFFu]) f |= FLAG_PF;
+    if ((ua ^ ub ^ res) & 0x10u) f |= FLAG_AF;
+    if (((ua ^ ub) & (ua ^ res)) & sign) f |= FLAG_OF;
+    cpu.eflags = f;
     return static_cast<uint32_t>(res);
 }
 
@@ -96,7 +116,7 @@ inline uint8_t Fetch8(X86CPUState& cpu) { return cpu.read8(cpu.seg_base[1] + cpu
 inline uint16_t Fetch16(X86CPUState& cpu) { uint16_t v = cpu.read16(cpu.seg_base[1] + cpu.eip); cpu.eip += 2; return v; }
 inline uint32_t Fetch32(X86CPUState& cpu) { uint32_t v = cpu.read32(cpu.seg_base[1] + cpu.eip); cpu.eip += 4; return v; }
 
-EA DecodeEA(X86CPUState& cpu, bool addr16, int seg_ovr, bool ignore_seg = false) {
+inline EA DecodeEA(X86CPUState& cpu, bool addr16, int seg_ovr, bool ignore_seg = false) {
     EA ea;
     uint8_t mrm = Fetch8(cpu);
     uint8_t mod = (mrm >> 6) & 3;
@@ -561,36 +581,21 @@ uint32_t ExecShiftOp(X86CPUState& cpu, int op_kind, uint32_t val, uint8_t count,
 
 } // namespace
 
-void X86CPUState::write8(uint32_t addr, uint8_t v) {
+void X86CPUState::WriteVgaNotify(uint32_t addr, uint32_t size) {
+    if (hal) hal->OnVideoMemoryWrite(addr, size);
+}
+
+void X86CPUState::WriteLfb8(uint32_t addr, uint8_t v) {
     if (vesa_lfb_ptr && addr >= vesa_lfb_base && addr - vesa_lfb_base < vesa_lfb_size) {
         vesa_lfb_ptr[addr - vesa_lfb_base] = v;
         if (hal) hal->OnVideoMemoryWrite(addr, 1);
-        return;
-    }
-    if (addr < mem_size) {
-        mem[addr] = v;
-        if (hal && addr >= 0xA0000u && addr < 0xC0000u) {
-            hal->OnVideoMemoryWrite(addr, 1);
-        }
     }
 }
 
-void X86CPUState::write16(uint32_t addr, uint16_t v) {
-    write8(addr, static_cast<uint8_t>(v & 0xFFu));
-    write8(addr + 1, static_cast<uint8_t>((v >> 8) & 0xFFu));
-}
-
-void X86CPUState::write32(uint32_t addr, uint32_t v) {
+void X86CPUState::WriteLfb32(uint32_t addr, uint32_t v) {
     if (vesa_lfb_ptr && addr >= vesa_lfb_base && addr - vesa_lfb_base + 4 <= vesa_lfb_size) {
         std::memcpy(&vesa_lfb_ptr[addr - vesa_lfb_base], &v, 4);
         if (hal) hal->OnVideoMemoryWrite(addr, 4);
-        return;
-    }
-    if (addr + 4 <= mem_size) {
-        std::memcpy(&mem[addr], &v, 4);
-        if (hal && addr >= 0xA0000u && addr < 0xC0000u) {
-            hal->OnVideoMemoryWrite(addr, 4);
-        }
     }
 }
 
@@ -692,30 +697,41 @@ void RecompRuntime::RegisterLiftedFunction(uint32_t entry_eip, LiftedFn fn) {
     lifted_funcs_[entry_eip] = fn;
 }
 
-bool RecompRuntime::RunSlice(uint32_t max_steps) {
+bool RecompRuntime::RunSlice(uint32_t max_steps, bool call_frame_tick) {
     s_current_ = this;
-    for (uint32_t i = 0; i < max_steps && !cpu_.halted; ++i) {
-        auto it = lifted_funcs_.find(cpu_.eip);
-        if (it != lifted_funcs_.end()) {
-            it->second(cpu_);
-            cpu_.cycle_count += 8;
-        } else {
+    if (__builtin_expect(lifted_funcs_.empty(), 1)) {
+        for (uint32_t i = 0; i < max_steps && !cpu_.halted; ++i) {
             if (!StepOne()) {
                 return false;
             }
+            if ((i & 4095u) == 4095u && cpu_.hal) {
+                cpu_.hal->OnStepTick(cpu_);
+            }
         }
-        if ((i & 255u) == 255u && cpu_.hal) {
-            cpu_.hal->OnStepTick(cpu_);
+    } else {
+        for (uint32_t i = 0; i < max_steps && !cpu_.halted; ++i) {
+            auto it = lifted_funcs_.find(cpu_.eip);
+            if (it != lifted_funcs_.end()) {
+                it->second(cpu_);
+                cpu_.cycle_count += 8;
+            } else {
+                if (!StepOne()) {
+                    return false;
+                }
+            }
+            if ((i & 4095u) == 4095u && cpu_.hal) {
+                cpu_.hal->OnStepTick(cpu_);
+            }
         }
     }
-    if (cpu_.hal) {
+    if (call_frame_tick && cpu_.hal) {
         cpu_.hal->OnFrameTick(cpu_);
     }
     return !cpu_.halted;
 }
 
 bool RecompRuntime::StepOne() {
-    if (cpu_.halted || (cpu_.seg_base[1] + cpu_.eip) >= cpu_.mem_size) {
+    if (__builtin_expect(cpu_.halted || (cpu_.seg_base[1] + cpu_.eip) >= cpu_.mem_size, 0)) {
         cpu_.halted = true;
         return false;
     }
@@ -727,27 +743,38 @@ bool RecompRuntime::StepOne() {
     int rep_mode = 0; // 1 = REP/REPE, 2 = REPNE
     int seg_ovr = -1; // 0=ES, 1=CS, 2=SS, 3=DS, 4=FS, 5=GS
 
-    for (int i = 0; i < 6; ++i) {
-        uint8_t p = cpu_.read8(cpu_.seg_base[1] + cpu_.eip);
-        if (p == 0x66) { op16 = true; cpu_.eip++; }
-        else if (p == 0x67) { addr16 = true; cpu_.eip++; }
-        else if (p == 0xF3) { rep_mode = 1; cpu_.eip++; }
-        else if (p == 0xF2) { rep_mode = 2; cpu_.eip++; }
-        else if (p == 0xF0) { cpu_.eip++; }
-        else if (p == 0x26) { seg_ovr = 0; cpu_.eip++; }
-        else if (p == 0x2E) { seg_ovr = 1; cpu_.eip++; }
-        else if (p == 0x36) { seg_ovr = 2; cpu_.eip++; }
-        else if (p == 0x3E) { seg_ovr = 3; cpu_.eip++; }
-        else if (p == 0x64) { seg_ovr = 4; cpu_.eip++; }
-        else if (p == 0x65) { seg_ovr = 5; cpu_.eip++; }
-        else break;
+    uint8_t op = Fetch8(cpu_);
+    if (__builtin_expect(IsPrefixByte(op), 0)) {
+        for (int i = 0; i < 6; ++i) {
+            if (op == 0x66) op16 = true;
+            else if (op == 0x67) addr16 = true;
+            else if (op == 0xF3) rep_mode = 1;
+            else if (op == 0xF2) rep_mode = 2;
+            else if (op == 0xF0) {}
+            else if (op == 0x26) seg_ovr = 0;
+            else if (op == 0x2E) seg_ovr = 1;
+            else if (op == 0x36) seg_ovr = 2;
+            else if (op == 0x3E) seg_ovr = 3;
+            else if (op == 0x64) seg_ovr = 4;
+            else if (op == 0x65) seg_ovr = 5;
+            else break;
+            op = Fetch8(cpu_);
+            if (!IsPrefixByte(op)) break;
+        }
     }
 
     const int bits = op16 ? 16 : 32;
-    const uint8_t op = Fetch8(cpu_);
 
+    switch (op) {
     // Standard ALU r/m, r and r, r/m (0x00..0x3B)
-    if (op <= 0x3B && (op & 0x07) < 4) {
+    case 0x00: case 0x01: case 0x02: case 0x03:
+    case 0x08: case 0x09: case 0x0A: case 0x0B:
+    case 0x10: case 0x11: case 0x12: case 0x13:
+    case 0x18: case 0x19: case 0x1A: case 0x1B:
+    case 0x20: case 0x21: case 0x22: case 0x23:
+    case 0x28: case 0x29: case 0x2A: case 0x2B:
+    case 0x30: case 0x31: case 0x32: case 0x33:
+    case 0x38: case 0x39: case 0x3A: case 0x3B: {
         int kind = (op >> 3) & 7;
         int wbits = (op & 1) ? bits : 8;
         bool dir_reg = (op & 2) != 0;
@@ -764,7 +791,10 @@ bool RecompRuntime::StepOne() {
     }
 
     // ALU AL/EAX, imm (0x04..0x3D)
-    if (op <= 0x3D && ((op & 0x07) == 4 || (op & 0x07) == 5)) {
+    case 0x04: case 0x05: case 0x0C: case 0x0D:
+    case 0x14: case 0x15: case 0x1C: case 0x1D:
+    case 0x24: case 0x25: case 0x2C: case 0x2D:
+    case 0x34: case 0x35: case 0x3C: case 0x3D: {
         int kind = (op >> 3) & 7;
         int wbits = (op & 1) ? bits : 8;
         uint32_t imm = (wbits == 8) ? Fetch8(cpu_) : (wbits == 16 ? Fetch16(cpu_) : Fetch32(cpu_));
@@ -775,13 +805,13 @@ bool RecompRuntime::StepOne() {
     }
 
     // PUSH / POP segment registers (ES=0, CS=1, SS=2, DS=3)
-    if (op == 0x06 || op == 0x0E || op == 0x16 || op == 0x1E) {
+    case 0x06: case 0x0E: case 0x16: case 0x1E: {
         int sreg = (op >> 3) & 3;
         if (op16) cpu_.push16(cpu_.seg[sreg]);
         else cpu_.push32(cpu_.seg[sreg]);
         return true;
     }
-    if (op == 0x07 || op == 0x17 || op == 0x1F) {
+    case 0x07: case 0x17: case 0x1F: {
         int sreg = (op >> 3) & 3;
         uint16_t sel = op16 ? cpu_.pop16() : static_cast<uint16_t>(cpu_.pop32());
         LoadSeg(cpu_, sreg, sel);
@@ -789,7 +819,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // BCD adjust (DAA, DAS, AAA, AAS)
-    if (op == 0x27 || op == 0x2F) {
+    case 0x27: case 0x2F: {
         uint8_t old_al = cpu_.reg8(0);
         bool old_cf = cpu_.cf();
         uint8_t al = old_al;
@@ -813,7 +843,7 @@ bool RecompRuntime::StepOne() {
         cpu_.set_flag(FLAG_PF, ParityEven(al));
         return true;
     }
-    if (op == 0x37 || op == 0x3F) {
+    case 0x37: case 0x3F: {
         uint8_t al = cpu_.reg8(0);
         uint8_t ah = cpu_.reg8(4);
         if (((al & 0x0Fu) > 9u) || cpu_.af()) {
@@ -831,7 +861,10 @@ bool RecompRuntime::StepOne() {
     }
 
     // INC / DEC r32/r16 (0x40..0x4F)
-    if (op >= 0x40 && op <= 0x4F) {
+    case 0x40: case 0x41: case 0x42: case 0x43:
+    case 0x44: case 0x45: case 0x46: case 0x47:
+    case 0x48: case 0x49: case 0x4A: case 0x4B:
+    case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
         int r = op & 7;
         bool is_dec = (op & 8) != 0;
         bool saved_cf = cpu_.cf();
@@ -843,13 +876,15 @@ bool RecompRuntime::StepOne() {
     }
 
     // PUSH / POP r32/r16 (0x50..0x5F)
-    if (op >= 0x50 && op <= 0x57) {
+    case 0x50: case 0x51: case 0x52: case 0x53:
+    case 0x54: case 0x55: case 0x56: case 0x57: {
         int r = op - 0x50;
         if (op16) cpu_.push16(cpu_.reg16(r));
         else cpu_.push32(cpu_.regs[r]);
         return true;
     }
-    if (op >= 0x58 && op <= 0x5F) {
+    case 0x58: case 0x59: case 0x5A: case 0x5B:
+    case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
         int r = op - 0x58;
         if (op16) cpu_.set_reg16(r, cpu_.pop16());
         else cpu_.regs[r] = cpu_.pop32();
@@ -857,7 +892,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // PUSHAD/PUSHA, POPAD/POPA, PUSHFD/PUSHF, POPFD/POPF
-    if (op == 0x60) {
+    case 0x60:
         if (op16) {
             uint16_t sp = cpu_.reg16(4);
             cpu_.push16(cpu_.reg16(0)); cpu_.push16(cpu_.reg16(1));
@@ -868,8 +903,7 @@ bool RecompRuntime::StepOne() {
             recomp_pushad(cpu_);
         }
         return true;
-    }
-    if (op == 0x61) {
+    case 0x61:
         if (op16) {
             cpu_.set_reg16(7, cpu_.pop16()); cpu_.set_reg16(6, cpu_.pop16());
             cpu_.set_reg16(5, cpu_.pop16()); (void)cpu_.pop16();
@@ -879,37 +913,33 @@ bool RecompRuntime::StepOne() {
             recomp_popad(cpu_);
         }
         return true;
-    }
-    if (op == 0x9C) {
+    case 0x9C:
         if (op16) cpu_.push16(static_cast<uint16_t>(cpu_.eflags & 0xFFFFu));
         else cpu_.push32(cpu_.eflags);
         return true;
-    }
-    if (op == 0x9D) {
+    case 0x9D:
         if (op16) cpu_.eflags = (cpu_.eflags & 0xFFFF0000u) | cpu_.pop16();
         else cpu_.eflags = cpu_.pop32();
         return true;
-    }
 
     // SAHF / LAHF / WAIT
-    if (op == 0x9E) {
+    case 0x9E: {
         uint8_t ah = cpu_.reg8(4);
         cpu_.eflags = (cpu_.eflags & ~0x00D5u) | (ah & 0xD5u);
         return true;
     }
-    if (op == 0x9F) {
+    case 0x9F:
         cpu_.set_reg8(4, static_cast<uint8_t>((cpu_.eflags & 0xD5u) | 0x02u));
         return true;
-    }
-    if (op == 0x9B) return true; // FWAIT
+    case 0x9B:
+        return true; // FWAIT
 
     // PUSH imm32/16 / imm8
-    if (op == 0x68) {
+    case 0x68:
         if (op16) cpu_.push16(Fetch16(cpu_));
         else cpu_.push32(Fetch32(cpu_));
         return true;
-    }
-    if (op == 0x6A) {
+    case 0x6A: {
         int32_t imm = static_cast<int8_t>(Fetch8(cpu_));
         if (op16) cpu_.push16(static_cast<uint16_t>(imm));
         else cpu_.push32(static_cast<uint32_t>(imm));
@@ -917,7 +947,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // IMUL r, r/m, imm (0x69 / 0x6B)
-    if (op == 0x69 || op == 0x6B) {
+    case 0x69: case 0x6B: {
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         int64_t a = op16 ? static_cast<int16_t>(ReadRM(cpu_, ea, 16))
                          : static_cast<int32_t>(ReadRM(cpu_, ea, 32));
@@ -933,7 +963,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // INS / OUTS (0x6C..0x6F)
-    if (op >= 0x6C && op <= 0x6F) {
+    case 0x6C: case 0x6D: case 0x6E: case 0x6F: {
         int wbits = (op & 1) ? bits : 8;
         int step = (wbits / 8) * (cpu_.df() ? -1 : 1);
         uint32_t count = rep_mode ? (addr16 ? cpu_.reg16(1) : cpu_.ecx()) : 1u;
@@ -966,7 +996,10 @@ bool RecompRuntime::StepOne() {
     }
 
     // Jcc short (0x70..0x7F)
-    if (op >= 0x70 && op <= 0x7F) {
+    case 0x70: case 0x71: case 0x72: case 0x73:
+    case 0x74: case 0x75: case 0x76: case 0x77:
+    case 0x78: case 0x79: case 0x7A: case 0x7B:
+    case 0x7C: case 0x7D: case 0x7E: case 0x7F: {
         int8_t rel = static_cast<int8_t>(Fetch8(cpu_));
         if (EvalCond(cpu_, op & 0x0F)) {
             cpu_.eip = static_cast<uint32_t>(static_cast<int64_t>(cpu_.eip) + rel);
@@ -975,7 +1008,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // Group 1 ALU r/m, imm (0x80..0x83)
-    if (op >= 0x80 && op <= 0x83) {
+    case 0x80: case 0x81: case 0x82: case 0x83: {
         int wbits = (op == 0x80 || op == 0x82) ? 8 : bits;
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         uint32_t imm = 0;
@@ -989,15 +1022,15 @@ bool RecompRuntime::StepOne() {
     }
 
     // TEST (0x84 / 0x85)
-    if (op == 0x84 || op == 0x85) {
+    case 0x84: case 0x85: {
         int wbits = (op == 0x84) ? 8 : bits;
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         SetFlagsLogic(cpu_, ReadRM(cpu_, ea, wbits) & ReadReg(cpu_, ea.reg, wbits), wbits);
         return true;
     }
 
-    // XCHG (0x86 / 0x87 / 0x91..0x97)
-    if (op == 0x86 || op == 0x87) {
+    // XCHG (0x86 / 0x87 / 0x91..0x97) & NOP (0x90)
+    case 0x86: case 0x87: {
         int wbits = (op == 0x86) ? 8 : bits;
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         uint32_t a = ReadRM(cpu_, ea, wbits);
@@ -1006,17 +1039,18 @@ bool RecompRuntime::StepOne() {
         WriteReg(cpu_, ea.reg, wbits, a);
         return true;
     }
-    if (op >= 0x91 && op <= 0x97) {
+    case 0x90:
+        return true; // NOP
+    case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: {
         int r = op - 0x90;
         uint32_t t = ReadReg(cpu_, 0, bits);
         WriteReg(cpu_, 0, bits, ReadReg(cpu_, r, bits));
         WriteReg(cpu_, r, bits, t);
         return true;
     }
-    if (op == 0x90) return true; // NOP
 
     // MOV r/m, r | r, r/m (0x88..0x8B) & LEA (0x8D) & MOV seg (0x8C/0x8E) & POP r/m (0x8F)
-    if (op >= 0x88 && op <= 0x8B) {
+    case 0x88: case 0x89: case 0x8A: case 0x8B: {
         int wbits = (op & 1) ? bits : 8;
         bool dir_reg = (op & 2) != 0;
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
@@ -1024,22 +1058,22 @@ bool RecompRuntime::StepOne() {
         else WriteRM(cpu_, ea, wbits, ReadReg(cpu_, ea.reg, wbits));
         return true;
     }
-    if (op == 0x8C) {
+    case 0x8C: {
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         WriteRM(cpu_, ea, 16, cpu_.seg[ea.reg & 7]);
         return true;
     }
-    if (op == 0x8E) {
+    case 0x8E: {
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         LoadSeg(cpu_, ea.reg & 7, static_cast<uint16_t>(ReadRM(cpu_, ea, 16)));
         return true;
     }
-    if (op == 0x8D) {
+    case 0x8D: {
         EA ea = DecodeEA(cpu_, addr16, seg_ovr, /*ignore_seg=*/true);
         WriteReg(cpu_, ea.reg, bits, ea.addr);
         return true;
     }
-    if (op == 0x8F) {
+    case 0x8F: {
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         uint32_t v = op16 ? cpu_.pop16() : cpu_.pop32();
         WriteRM(cpu_, ea, bits, v);
@@ -1047,17 +1081,15 @@ bool RecompRuntime::StepOne() {
     }
 
     // CBW/CWDE (0x98), CWD/CDQ (0x99), CALL FAR ptr (0x9A)
-    if (op == 0x98) {
+    case 0x98:
         if (op16) cpu_.set_reg16(0, static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(cpu_.reg8(0)))));
         else cpu_.eax() = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(cpu_.reg16(0))));
         return true;
-    }
-    if (op == 0x99) {
+    case 0x99:
         if (op16) cpu_.set_reg16(2, (cpu_.reg16(0) & 0x8000u) ? 0xFFFFu : 0x0000u);
         else cpu_.edx() = (cpu_.eax() & 0x80000000u) ? 0xFFFFFFFFu : 0x00000000u;
         return true;
-    }
-    if (op == 0x9A) {
+    case 0x9A: {
         uint32_t new_eip = op16 ? Fetch16(cpu_) : Fetch32(cpu_);
         uint16_t new_cs = Fetch16(cpu_);
         if (op16) { cpu_.push16(cpu_.seg[1]); cpu_.push16(static_cast<uint16_t>(cpu_.eip)); }
@@ -1068,7 +1100,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // MOV moffs (0xA0..0xA3)
-    if (op >= 0xA0 && op <= 0xA3) {
+    case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
         uint32_t sbase = cpu_.seg_base[(seg_ovr >= 0) ? seg_ovr : 3];
         uint32_t addr = sbase + (addr16 ? Fetch16(cpu_) : Fetch32(cpu_));
         int wbits = (op & 1) ? bits : 8;
@@ -1083,12 +1115,63 @@ bool RecompRuntime::StepOne() {
     }
 
     // String ops (MOVS / CMPS / STOS / LODS / SCAS)
-    if ((op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF)) {
+    case 0xA4: case 0xA5: case 0xA6: case 0xA7:
+    case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF: {
         int wbits = (op & 1) ? bits : 8;
-        int step = (wbits / 8) * (cpu_.df() ? -1 : 1);
+        int elem_bytes = wbits / 8;
+        int step = elem_bytes * (cpu_.df() ? -1 : 1);
         uint32_t count = rep_mode ? (addr16 ? cpu_.reg16(1) : cpu_.ecx()) : 1u;
         uint32_t src_base = cpu_.seg_base[(seg_ovr >= 0) ? seg_ovr : 3];
         uint32_t dst_base = cpu_.seg_base[0];
+
+        // Fast bulk path for forward REP MOVS / REP STOS in 32-bit addressing
+        if (rep_mode && count > 1 && !cpu_.df() && !addr16) {
+            uint64_t total_bytes = static_cast<uint64_t>(count) * static_cast<uint64_t>(elem_bytes);
+            if ((op == 0xA4 || op == 0xA5)) {
+                uint64_t s = static_cast<uint64_t>(src_base) + cpu_.esi();
+                uint64_t d = static_cast<uint64_t>(dst_base) + cpu_.edi();
+                if (s + total_bytes <= cpu_.mem_size && d + total_bytes <= cpu_.mem_size) {
+                    if (d + total_bytes <= s || s + total_bytes <= d) {
+                        std::memcpy(&cpu_.mem[d], &cpu_.mem[s], static_cast<size_t>(total_bytes));
+                    } else {
+                        for (uint64_t k = 0; k < total_bytes; ++k) cpu_.mem[d + k] = cpu_.mem[s + k];
+                    }
+                    if (cpu_.hal && d < 0xC0000u && d + total_bytes > 0xA0000u) {
+                        uint32_t vstart = static_cast<uint32_t>(std::max<uint64_t>(d, 0xA0000u));
+                        uint32_t vend = static_cast<uint32_t>(std::min<uint64_t>(d + total_bytes, 0xC0000u));
+                        cpu_.hal->OnVideoMemoryWrite(vstart, vend - vstart);
+                    }
+                    cpu_.esi() += static_cast<uint32_t>(total_bytes);
+                    cpu_.edi() += static_cast<uint32_t>(total_bytes);
+                    cpu_.ecx() = 0;
+                    return true;
+                }
+            } else if ((op == 0xAA || op == 0xAB)) {
+                uint64_t d = static_cast<uint64_t>(dst_base) + cpu_.edi();
+                if (d + total_bytes <= cpu_.mem_size) {
+                    if (wbits == 8) {
+                        std::memset(&cpu_.mem[d], cpu_.reg8(0), static_cast<size_t>(total_bytes));
+                    } else if (wbits == 16) {
+                        uint16_t v = cpu_.reg16(0);
+                        uint8_t* ptr = &cpu_.mem[d];
+                        for (uint32_t k = 0; k < count; ++k) std::memcpy(ptr + k * 2u, &v, 2);
+                    } else {
+                        uint32_t v = cpu_.eax();
+                        uint8_t* ptr = &cpu_.mem[d];
+                        for (uint32_t k = 0; k < count; ++k) std::memcpy(ptr + k * 4u, &v, 4);
+                    }
+                    if (cpu_.hal && d < 0xC0000u && d + total_bytes > 0xA0000u) {
+                        uint32_t vstart = static_cast<uint32_t>(std::max<uint64_t>(d, 0xA0000u));
+                        uint32_t vend = static_cast<uint32_t>(std::min<uint64_t>(d + total_bytes, 0xC0000u));
+                        cpu_.hal->OnVideoMemoryWrite(vstart, vend - vstart);
+                    }
+                    cpu_.edi() += static_cast<uint32_t>(total_bytes);
+                    cpu_.ecx() = 0;
+                    return true;
+                }
+            }
+        }
+
         auto get_si = [&]() -> uint32_t { return addr16 ? cpu_.reg16(6) : cpu_.esi(); };
         auto get_di = [&]() -> uint32_t { return addr16 ? cpu_.reg16(7) : cpu_.edi(); };
         auto adv_si = [&]() { if (addr16) cpu_.set_reg16(6, static_cast<uint16_t>(cpu_.reg16(6) + step)); else cpu_.esi() += step; };
@@ -1148,7 +1231,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // TEST AL/EAX, imm (0xA8 / 0xA9)
-    if (op == 0xA8 || op == 0xA9) {
+    case 0xA8: case 0xA9: {
         int wbits = (op == 0xA8) ? 8 : bits;
         uint32_t imm = (wbits == 8) ? Fetch8(cpu_) : (wbits == 16 ? Fetch16(cpu_) : Fetch32(cpu_));
         SetFlagsLogic(cpu_, ReadReg(cpu_, 0, wbits) & imm, wbits);
@@ -1156,15 +1239,19 @@ bool RecompRuntime::StepOne() {
     }
 
     // MOV reg, imm (0xB0..0xBF)
-    if (op >= 0xB0 && op <= 0xB7) { cpu_.set_reg8(op - 0xB0, Fetch8(cpu_)); return true; }
-    if (op >= 0xB8 && op <= 0xBF) {
+    case 0xB0: case 0xB1: case 0xB2: case 0xB3:
+    case 0xB4: case 0xB5: case 0xB6: case 0xB7:
+        cpu_.set_reg8(op - 0xB0, Fetch8(cpu_));
+        return true;
+    case 0xB8: case 0xB9: case 0xBA: case 0xBB:
+    case 0xBC: case 0xBD: case 0xBE: case 0xBF: {
         int r = op - 0xB8;
         WriteReg(cpu_, r, bits, op16 ? Fetch16(cpu_) : Fetch32(cpu_));
         return true;
     }
 
     // Shifts (0xC0, 0xC1, 0xD0..0xD3)
-    if (op == 0xC0 || op == 0xC1 || (op >= 0xD0 && op <= 0xD3)) {
+    case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: {
         int wbits = (op == 0xC0 || op == 0xD0 || op == 0xD2) ? 8 : bits;
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         uint8_t cnt = (op == 0xC0 || op == 0xC1) ? Fetch8(cpu_)
@@ -1175,21 +1262,20 @@ bool RecompRuntime::StepOne() {
     }
 
     // RET / RETF / ENTER / LEAVE / LES / LDS / IRET
-    if (op == 0xC3) { cpu_.eip = op16 ? cpu_.pop16() : cpu_.pop32(); return true; }
-    if (op == 0xC2) { uint16_t imm = Fetch16(cpu_); cpu_.eip = op16 ? cpu_.pop16() : cpu_.pop32(); cpu_.esp() += imm; return true; }
-    if (op == 0xCA) {
+    case 0xC3: cpu_.eip = op16 ? cpu_.pop16() : cpu_.pop32(); return true;
+    case 0xC2: { uint16_t imm = Fetch16(cpu_); cpu_.eip = op16 ? cpu_.pop16() : cpu_.pop32(); cpu_.esp() += imm; return true; }
+    case 0xCA: {
         uint16_t imm = Fetch16(cpu_);
         cpu_.eip = op16 ? cpu_.pop16() : cpu_.pop32();
         LoadSeg(cpu_, 1, op16 ? cpu_.pop16() : static_cast<uint16_t>(cpu_.pop32()));
         cpu_.esp() += imm;
         return true;
     }
-    if (op == 0xCB) {
+    case 0xCB:
         cpu_.eip = op16 ? cpu_.pop16() : cpu_.pop32();
         LoadSeg(cpu_, 1, op16 ? cpu_.pop16() : static_cast<uint16_t>(cpu_.pop32()));
         return true;
-    }
-    if (op == 0xC4 || op == 0xC5) { // LES / LDS
+    case 0xC4: case 0xC5: { // LES / LDS
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         uint32_t off = op16 ? cpu_.read16(ea.addr) : cpu_.read32(ea.addr);
         uint16_t sel = cpu_.read16(ea.addr + (op16 ? 2u : 4u));
@@ -1197,7 +1283,7 @@ bool RecompRuntime::StepOne() {
         LoadSeg(cpu_, (op == 0xC4) ? 0 : 3, sel);
         return true;
     }
-    if (op == 0xC8) { // ENTER
+    case 0xC8: { // ENTER
         uint16_t alloc_sz = Fetch16(cpu_);
         uint8_t nest = Fetch8(cpu_) & 31u;
         cpu_.push32(cpu_.ebp());
@@ -1213,8 +1299,8 @@ bool RecompRuntime::StepOne() {
         cpu_.esp() -= alloc_sz;
         return true;
     }
-    if (op == 0xC9) { cpu_.esp() = cpu_.ebp(); cpu_.ebp() = op16 ? cpu_.pop16() : cpu_.pop32(); return true; }
-    if (op == 0xCF) { // IRETD / IRET
+    case 0xC9: cpu_.esp() = cpu_.ebp(); cpu_.ebp() = op16 ? cpu_.pop16() : cpu_.pop32(); return true;
+    case 0xCF: // IRETD / IRET
         if (op16) {
             cpu_.eip = cpu_.pop16();
             LoadSeg(cpu_, 1, cpu_.pop16());
@@ -1225,10 +1311,9 @@ bool RecompRuntime::StepOne() {
             cpu_.eflags = cpu_.pop32();
         }
         return true;
-    }
 
     // MOV r/m, imm (0xC6 / 0xC7)
-    if (op == 0xC6 || op == 0xC7) {
+    case 0xC6: case 0xC7: {
         int wbits = (op == 0xC6) ? 8 : bits;
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         uint32_t imm = (wbits == 8) ? Fetch8(cpu_) : (wbits == 16 ? Fetch16(cpu_) : Fetch32(cpu_));
@@ -1237,18 +1322,17 @@ bool RecompRuntime::StepOne() {
     }
 
     // INT imm8 (0xCD) / INTO (0xCE)
-    if (op == 0xCD) {
+    case 0xCD: {
         uint8_t vec = Fetch8(cpu_);
         if (cpu_.hal) cpu_.hal->OnInterrupt(vec, cpu_);
         return true;
     }
-    if (op == 0xCE) {
+    case 0xCE:
         if (cpu_.of() && cpu_.hal) cpu_.hal->OnInterrupt(4, cpu_);
         return true;
-    }
 
     // AAM / AAD / XLATB
-    if (op == 0xD4) {
+    case 0xD4: {
         uint8_t base = Fetch8(cpu_);
         if (base != 0) {
             uint8_t al = cpu_.reg8(0);
@@ -1258,7 +1342,7 @@ bool RecompRuntime::StepOne() {
         }
         return true;
     }
-    if (op == 0xD5) {
+    case 0xD5: {
         uint8_t base = Fetch8(cpu_);
         uint8_t al = static_cast<uint8_t>((cpu_.reg8(0) + cpu_.reg8(4) * base) & 0xFFu);
         cpu_.set_reg8(0, al);
@@ -1266,7 +1350,7 @@ bool RecompRuntime::StepOne() {
         SetFlagsLogic(cpu_, al, 8);
         return true;
     }
-    if (op == 0xD7) {
+    case 0xD7: {
         uint32_t sbase = cpu_.seg_base[(seg_ovr >= 0) ? seg_ovr : 3];
         uint32_t idx = (addr16 ? cpu_.reg16(3) : cpu_.ebx()) + cpu_.reg8(0);
         cpu_.set_reg8(0, cpu_.read8(sbase + idx));
@@ -1274,33 +1358,33 @@ bool RecompRuntime::StepOne() {
     }
 
     // CALL / JMP rel / JMP FAR
-    if (op == 0xE8) {
+    case 0xE8: {
         int32_t rel = op16 ? static_cast<int16_t>(Fetch16(cpu_)) : static_cast<int32_t>(Fetch32(cpu_));
         if (op16) cpu_.push16(static_cast<uint16_t>(cpu_.eip));
         else cpu_.push32(cpu_.eip);
         cpu_.eip = static_cast<uint32_t>(static_cast<int64_t>(cpu_.eip) + rel);
         return true;
     }
-    if (op == 0xE9) {
+    case 0xE9: {
         int32_t rel = op16 ? static_cast<int16_t>(Fetch16(cpu_)) : static_cast<int32_t>(Fetch32(cpu_));
         cpu_.eip = static_cast<uint32_t>(static_cast<int64_t>(cpu_.eip) + rel);
         return true;
     }
-    if (op == 0xEA) {
+    case 0xEA: {
         uint32_t new_eip = op16 ? Fetch16(cpu_) : Fetch32(cpu_);
         uint16_t new_cs = Fetch16(cpu_);
         LoadSeg(cpu_, 1, new_cs);
         cpu_.eip = new_eip;
         return true;
     }
-    if (op == 0xEB) {
+    case 0xEB: {
         int8_t rel = static_cast<int8_t>(Fetch8(cpu_));
         cpu_.eip = static_cast<uint32_t>(static_cast<int64_t>(cpu_.eip) + rel);
         return true;
     }
 
     // LOOP / JECXZ (0xE0..0xE3)
-    if (op >= 0xE0 && op <= 0xE3) {
+    case 0xE0: case 0xE1: case 0xE2: case 0xE3: {
         int8_t rel = static_cast<int8_t>(Fetch8(cpu_));
         bool take = false;
         uint32_t cnt = addr16 ? cpu_.reg16(1) : cpu_.ecx();
@@ -1319,14 +1403,14 @@ bool RecompRuntime::StepOne() {
     }
 
     // IN / OUT
-    if (op == 0xE4 || op == 0xE5 || op == 0xEC || op == 0xED) {
+    case 0xE4: case 0xE5: case 0xEC: case 0xED: {
         uint16_t port = (op <= 0xE5) ? Fetch8(cpu_) : cpu_.reg16(2);
         int wbits = (op & 1) ? bits : 8;
         uint32_t val = cpu_.hal ? cpu_.hal->PortIn(port, wbits / 8) : 0xFFFFFFFFu;
         WriteReg(cpu_, 0, wbits, val);
         return true;
     }
-    if (op == 0xE6 || op == 0xE7 || op == 0xEE || op == 0xEF) {
+    case 0xE6: case 0xE7: case 0xEE: case 0xEF: {
         uint16_t port = (op <= 0xE7) ? Fetch8(cpu_) : cpu_.reg16(2);
         int wbits = (op & 1) ? bits : 8;
         if (cpu_.hal) cpu_.hal->PortOut(port, ReadReg(cpu_, 0, wbits), wbits / 8);
@@ -1334,17 +1418,17 @@ bool RecompRuntime::StepOne() {
     }
 
     // Flags & Halt
-    if (op == 0xF5) { cpu_.set_flag(FLAG_CF, !cpu_.cf()); return true; }
-    if (op == 0xF8) { cpu_.set_flag(FLAG_CF, false); return true; }
-    if (op == 0xF9) { cpu_.set_flag(FLAG_CF, true); return true; }
-    if (op == 0xFA) { cpu_.set_flag(FLAG_IF, false); return true; } // CLI
-    if (op == 0xFB) { cpu_.set_flag(FLAG_IF, true); return true; }  // STI
-    if (op == 0xFC) { cpu_.set_flag(FLAG_DF, false); return true; }
-    if (op == 0xFD) { cpu_.set_flag(FLAG_DF, true); return true; }
-    if (op == 0xCC || op == 0xF4) { cpu_.halted = true; return false; }
+    case 0xF5: cpu_.set_flag(FLAG_CF, !cpu_.cf()); return true;
+    case 0xF8: cpu_.set_flag(FLAG_CF, false); return true;
+    case 0xF9: cpu_.set_flag(FLAG_CF, true); return true;
+    case 0xFA: cpu_.set_flag(FLAG_IF, false); return true; // CLI
+    case 0xFB: cpu_.set_flag(FLAG_IF, true); return true;  // STI
+    case 0xFC: cpu_.set_flag(FLAG_DF, false); return true;
+    case 0xFD: cpu_.set_flag(FLAG_DF, true); return true;
+    case 0xCC: case 0xF4: cpu_.halted = true; return false;
 
     // Group 3 (0xF6 / 0xF7)
-    if (op == 0xF6 || op == 0xF7) {
+    case 0xF6: case 0xF7: {
         int wbits = (op == 0xF6) ? 8 : bits;
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         uint32_t val = ReadRM(cpu_, ea, wbits);
@@ -1426,7 +1510,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // Group 4/5 (0xFE / 0xFF)
-    if (op == 0xFE || op == 0xFF) {
+    case 0xFE: case 0xFF: {
         int wbits = (op == 0xFE) ? 8 : bits;
         EA ea = DecodeEA(cpu_, addr16, seg_ovr);
         switch (ea.reg) {
@@ -1479,7 +1563,7 @@ bool RecompRuntime::StepOne() {
     }
 
     // 0x0F two-byte instructions
-    if (op == 0x0F) {
+    case 0x0F: {
         uint8_t op2 = Fetch8(cpu_);
         if (op2 >= 0x80 && op2 <= 0x8F) {
             int32_t rel = op16 ? static_cast<int16_t>(Fetch16(cpu_)) : static_cast<int32_t>(Fetch32(cpu_));
@@ -1660,9 +1744,13 @@ bool RecompRuntime::StepOne() {
     }
 
     // x87 FPU (0xD8..0xDF)
-    if (op >= 0xD8 && op <= 0xDF) {
+    case 0xD8: case 0xD9: case 0xDA: case 0xDB:
+    case 0xDC: case 0xDD: case 0xDE: case 0xDF:
         ExecX87(cpu_, op, addr16, seg_ovr);
         return true;
+
+    default:
+        break;
     }
 
     (void)insn_start_eip;

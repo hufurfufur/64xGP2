@@ -93,18 +93,23 @@ struct X86CPUState {
         else eflags &= ~bit;
     }
 
-    uint8_t read8(uint32_t addr) const {
+    inline uint8_t read8(uint32_t addr) const {
+        if (__builtin_expect(addr < mem_size, 1)) return mem[addr];
         if (vesa_lfb_ptr && addr >= vesa_lfb_base && addr - vesa_lfb_base < vesa_lfb_size) {
             return vesa_lfb_ptr[addr - vesa_lfb_base];
         }
-        if (addr < mem_size) return mem[addr];
         return 0;
     }
-    uint16_t read16(uint32_t addr) const {
+    inline uint16_t read16(uint32_t addr) const {
+        if (__builtin_expect(addr + 2 <= mem_size, 1)) {
+            uint16_t v;
+            std::memcpy(&v, &mem[addr], 2);
+            return v;
+        }
         return static_cast<uint16_t>(read8(addr)) | (static_cast<uint16_t>(read8(addr + 1)) << 8);
     }
-    uint32_t read32(uint32_t addr) const {
-        if (addr + 4 <= mem_size) {
+    inline uint32_t read32(uint32_t addr) const {
+        if (__builtin_expect(addr + 4 <= mem_size, 1)) {
             uint32_t v;
             std::memcpy(&v, &mem[addr], 4);
             return v;
@@ -112,9 +117,41 @@ struct X86CPUState {
         return static_cast<uint32_t>(read16(addr)) | (static_cast<uint32_t>(read16(addr + 2)) << 16);
     }
 
-    void write8(uint32_t addr, uint8_t v);
-    void write16(uint32_t addr, uint16_t v);
-    void write32(uint32_t addr, uint32_t v);
+    inline void write8(uint32_t addr, uint8_t v) {
+        if (__builtin_expect(addr < mem_size, 1)) {
+            mem[addr] = v;
+            if (__builtin_expect(addr >= 0xA0000u && addr < 0xC0000u, 0)) {
+                WriteVgaNotify(addr, 1);
+            }
+            return;
+        }
+        WriteLfb8(addr, v);
+    }
+    inline void write16(uint32_t addr, uint16_t v) {
+        if (__builtin_expect(addr + 2 <= mem_size, 1)) {
+            std::memcpy(&mem[addr], &v, 2);
+            if (__builtin_expect(addr >= 0xA0000u && addr < 0xC0000u, 0)) {
+                WriteVgaNotify(addr, 2);
+            }
+            return;
+        }
+        WriteLfb8(addr, static_cast<uint8_t>(v & 0xFFu));
+        WriteLfb8(addr + 1, static_cast<uint8_t>((v >> 8) & 0xFFu));
+    }
+    inline void write32(uint32_t addr, uint32_t v) {
+        if (__builtin_expect(addr + 4 <= mem_size, 1)) {
+            std::memcpy(&mem[addr], &v, 4);
+            if (__builtin_expect(addr >= 0xA0000u && addr < 0xC0000u, 0)) {
+                WriteVgaNotify(addr, 4);
+            }
+            return;
+        }
+        WriteLfb32(addr, v);
+    }
+
+    void WriteVgaNotify(uint32_t addr, uint32_t size);
+    void WriteLfb8(uint32_t addr, uint8_t v);
+    void WriteLfb32(uint32_t addr, uint32_t v);
 
     void push16(uint16_t v) {
         regs[4] -= 2;

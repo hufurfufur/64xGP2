@@ -34,6 +34,12 @@ public:
     void StopVoice(int voice_id);
     void StopAll();
 
+    // Non-blocking Sound Blaster DMA PCM stream feed (8-bit unsigned or 16-bit signed, mono/stereo)
+    void PushDmaPcm(const uint8_t* data, uint32_t byte_len, uint32_t sample_rate,
+                    bool stereo, bool is_16bit_signed);
+    uint64_t streamed_frames() const { return streamed_frames_; }
+    uint32_t non_silent_frames() const { return non_silent_frames_; }
+
     // Parse HMI SOUND.CFG & SAMPLE.CAT index
     bool hmi_initialized() const { return hmi_initialized_; }
     uint32_t sample_cat_size() const { return static_cast<uint32_t>(sample_cat_.size()); }
@@ -42,9 +48,18 @@ private:
     static void SDLCALL AudioCallback(void* userdata, Uint8* stream, int len);
     void MixAudio(int16_t* out_stereo, int frames);
 
+    static constexpr uint32_t RING_FRAMES = 32768; // ~1.5s stereo ring buffer at 22050 Hz
+    static constexpr uint32_t RING_MASK = RING_FRAMES - 1;
+
     SDL_AudioDeviceID dev_id_ = 0;
     std::mutex mutex_;
     HmiVoice voices_[MAX_VOICES]{};
+    std::vector<int16_t> stream_ring_;
+    uint32_t ring_read_ = 0;
+    uint32_t ring_write_ = 0;
+    double resample_pos_ = 0.0;
+    uint64_t streamed_frames_ = 0;
+    uint32_t non_silent_frames_ = 0;
     bool hmi_initialized_ = false;
     std::vector<uint8_t> sound_cfg_;
     std::vector<uint8_t> sample_cat_;
