@@ -37,6 +37,8 @@ public:
     static RecompRuntime* Current() { return s_current_; }
 
 private:
+    bool RunFastFlat32(uint32_t max_steps);
+
     X86CPUState cpu_;
     std::unordered_map<uint32_t, LiftedFn> lifted_funcs_;
     static thread_local RecompRuntime* s_current_;

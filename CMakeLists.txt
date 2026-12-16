@@ -38,6 +38,9 @@ if(ANDROID)
     set(SDL_STATIC ON CACHE BOOL "" FORCE)
     set(SDL_TEST OFF CACHE BOOL "" FORCE)
     add_subdirectory(${SDL2_DIR} ${CMAKE_CURRENT_BINARY_DIR}/sdl2-build EXCLUDE_FROM_ALL)
+    if(TARGET SDL2-static)
+        target_compile_options(SDL2-static PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG)
+    endif()
 
     add_library(main SHARED
         src/engine/gp2_engine.cpp

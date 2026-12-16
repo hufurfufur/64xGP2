@@ -120,7 +120,7 @@ struct X86CPUState {
     inline void write8(uint32_t addr, uint8_t v) {
         if (__builtin_expect(addr < mem_size, 1)) {
             mem[addr] = v;
-            if (__builtin_expect(addr >= 0xA0000u && addr < 0xC0000u, 0)) {
+            if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
                 WriteVgaNotify(addr, 1);
             }
             return;
@@ -130,7 +130,7 @@ struct X86CPUState {
     inline void write16(uint32_t addr, uint16_t v) {
         if (__builtin_expect(addr + 2 <= mem_size, 1)) {
             std::memcpy(&mem[addr], &v, 2);
-            if (__builtin_expect(addr >= 0xA0000u && addr < 0xC0000u, 0)) {
+            if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
                 WriteVgaNotify(addr, 2);
             }
             return;
@@ -141,7 +141,7 @@ struct X86CPUState {
     inline void write32(uint32_t addr, uint32_t v) {
         if (__builtin_expect(addr + 4 <= mem_size, 1)) {
             std::memcpy(&mem[addr], &v, 4);
-            if (__builtin_expect(addr >= 0xA0000u && addr < 0xC0000u, 0)) {
+            if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
                 WriteVgaNotify(addr, 4);
             }
             return;

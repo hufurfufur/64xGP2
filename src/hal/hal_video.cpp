@@ -254,13 +254,40 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
             }
         } else if (mode_kind_ == VideoModeKind::Vesa640x480 || mode_kind_ == VideoModeKind::Vesa800x600) {
             const uint32_t start_off = static_cast<uint32_t>(pan_y_) * static_cast<uint32_t>(width_) + pan_x_;
-            for (size_t i = 0; i < px_count; ++i) {
-                uint8_t idx = (start_off + i < vesa_lfb_.size()) ? vesa_lfb_[start_off + i] : 0;
-                rgba_fb_[i] = palette_rgba_[idx];
+            const uint32_t* __restrict pal = palette_rgba_.data();
+            uint32_t* __restrict dst = rgba_fb_.data();
+            if (start_off + px_count <= vesa_lfb_.size()) {
+                const uint8_t* __restrict src = vesa_lfb_.data() + start_off;
+                size_t i = 0;
+                for (; i + 4 <= px_count; i += 4) {
+                    dst[i + 0] = pal[src[i + 0]];
+                    dst[i + 1] = pal[src[i + 1]];
+                    dst[i + 2] = pal[src[i + 2]];
+                    dst[i + 3] = pal[src[i + 3]];
+                }
+                for (; i < px_count; ++i) {
+                    dst[i] = pal[src[i]];
+                }
+            } else {
+                for (size_t i = 0; i < px_count; ++i) {
+                    uint8_t idx = (start_off + i < vesa_lfb_.size()) ? vesa_lfb_[start_off + i] : 0;
+                    dst[i] = pal[idx];
+                }
             }
         } else {
-            for (size_t i = 0; i < px_count && i < indexed_fb_.size(); ++i) {
-                rgba_fb_[i] = palette_rgba_[indexed_fb_[i]];
+            const uint32_t* __restrict pal = palette_rgba_.data();
+            const uint8_t* __restrict src = indexed_fb_.data();
+            uint32_t* __restrict dst = rgba_fb_.data();
+            const size_t n = std::min(px_count, indexed_fb_.size());
+            size_t i = 0;
+            for (; i + 4 <= n; i += 4) {
+                dst[i + 0] = pal[src[i + 0]];
+                dst[i + 1] = pal[src[i + 1]];
+                dst[i + 2] = pal[src[i + 2]];
+                dst[i + 3] = pal[src[i + 3]];
+            }
+            for (; i < n; ++i) {
+                dst[i] = pal[src[i]];
             }
         }
 

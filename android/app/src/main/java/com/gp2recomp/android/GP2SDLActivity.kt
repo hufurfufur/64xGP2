@@ -31,7 +31,6 @@ class GP2SDLActivity : SDLActivity() {
     private var gearUp = false
     private var gearDown = false
 
-    private var menuOverlay: FrameLayout? = null
     private var raceOverlay: FrameLayout? = null
     private var currentRaceMode: Boolean? = null
 
@@ -45,7 +44,6 @@ class GP2SDLActivity : SDLActivity() {
             }
             if (currentRaceMode != inRace) {
                 currentRaceMode = inRace
-                menuOverlay?.visibility = if (inRace) View.GONE else View.VISIBLE
                 raceOverlay?.visibility = if (inRace) View.VISIBLE else View.GONE
             }
             uiHandler.postDelayed(this, 150L)
@@ -184,79 +182,34 @@ class GP2SDLActivity : SDLActivity() {
         val root = window.decorView.findViewById<ViewGroup>(android.R.id.content) ?: return
 
         // ============================================================
-        // 1) 2D MENU OVERLAY: D-pad (Up/Down/Left/Right) + ENTER / ESC
+        // 1) ALWAYS-AVAILABLE TOP-RIGHT ACTIONS: ESC + ENTER
+        //    (In 2D menu, D-pad is removed so 1:1 touch mouse has full screen)
         // ============================================================
-        val menuLayer = FrameLayout(this)
-
-        val dpadBtnSize = dp(52)
-        val dpadGap = dp(4)
-
-        val dpadCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-
-            // Top: UP
-            addView(
-                makeOverlayBtn("▲") { pressed -> nativeSetKeyState(0, 0x48, pressed) },
-                LinearLayout.LayoutParams(dpadBtnSize, dpadBtnSize).apply { bottomMargin = dpadGap }
-            )
-
-            // Middle: LEFT + spacer + RIGHT
-            val midRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(
-                    makeOverlayBtn("◄") { pressed -> nativeSetKeyState(0, 0x4B, pressed) },
-                    LinearLayout.LayoutParams(dpadBtnSize, dpadBtnSize).apply { rightMargin = dpadBtnSize + dpadGap * 2 }
-                )
-                addView(
-                    makeOverlayBtn("►") { pressed -> nativeSetKeyState(0, 0x4D, pressed) },
-                    LinearLayout.LayoutParams(dpadBtnSize, dpadBtnSize)
-                )
-            }
-            addView(midRow, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dpadGap })
-
-            // Bottom: DOWN
-            addView(
-                makeOverlayBtn("▼") { pressed -> nativeSetKeyState(0, 0x50, pressed) },
-                LinearLayout.LayoutParams(dpadBtnSize, dpadBtnSize)
-            )
-        }
-        menuLayer.addView(
-            dpadCol,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.START
-            ).apply { setMargins(dp(16), 0, 0, dp(16)) }
-        )
-
-        // Menu bottom-right: ESC + ENTER
-        val menuActionRow = LinearLayout(this).apply {
+        val topActionLayer = FrameLayout(this)
+        val topActionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(
                 makeOverlayBtn("ESC") { pressed -> nativeSetKeyState(27, 0x01, pressed) },
-                LinearLayout.LayoutParams(dp(72), dp(48)).apply { rightMargin = dp(10) }
+                LinearLayout.LayoutParams(dp(64), dp(40)).apply { rightMargin = dp(8) }
             )
             addView(
                 makeOverlayBtn("ENTER") { pressed -> nativeSetKeyState(13, 0x1C, pressed) },
-                LinearLayout.LayoutParams(dp(86), dp(48))
+                LinearLayout.LayoutParams(dp(74), dp(40))
             )
         }
-        menuLayer.addView(
-            menuActionRow,
+        topActionLayer.addView(
+            topActionRow,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
-            ).apply { setMargins(0, 0, dp(16), dp(18)) }
+                Gravity.TOP or Gravity.END
+            ).apply { setMargins(0, dp(14), dp(14), 0) }
         )
 
         // ============================================================
-        // 2) 3D RACE OVERLAY: < STEER / STEER >, GAS / BRAKE, GEAR +/-
+        // 2) 3D RACE OVERLAY (auto-shown only during 3D race):
+        //    Bottom-left: < STEER / STEER >
+        //    Bottom-right: GAS / BRAKE, GEAR - / GEAR +
         // ============================================================
         val raceLayer = FrameLayout(this).apply {
             visibility = View.GONE
@@ -334,28 +287,6 @@ class GP2SDLActivity : SDLActivity() {
             ).apply { setMargins(0, 0, dp(16), dp(16)) }
         )
 
-        // Top-right in race: ESC (pause/menu) + ENTER
-        val raceMenuRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(
-                makeOverlayBtn("ESC") { pressed -> nativeSetKeyState(27, 0x01, pressed) },
-                LinearLayout.LayoutParams(dp(64), dp(40)).apply { rightMargin = dp(8) }
-            )
-            addView(
-                makeOverlayBtn("ENTER") { pressed -> nativeSetKeyState(13, 0x1C, pressed) },
-                LinearLayout.LayoutParams(dp(74), dp(40))
-            )
-        }
-        raceLayer.addView(
-            raceMenuRow,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply { setMargins(0, dp(14), dp(14), 0) }
-        )
-
-        menuOverlay = menuLayer
         raceOverlay = raceLayer
         currentRaceMode = false
 
@@ -363,7 +294,7 @@ class GP2SDLActivity : SDLActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         )
-        root.addView(menuLayer, fullParams)
         root.addView(raceLayer, fullParams)
+        root.addView(topActionLayer, fullParams)
     }
 }

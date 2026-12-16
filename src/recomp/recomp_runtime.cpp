@@ -700,6 +700,11 @@ void RecompRuntime::RegisterLiftedFunction(uint32_t entry_eip, LiftedFn fn) {
 bool RecompRuntime::RunSlice(uint32_t max_steps, bool call_frame_tick) {
     s_current_ = this;
     if (__builtin_expect(lifted_funcs_.empty(), 1)) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (!RunFastFlat32(max_steps)) {
+            return false;
+        }
+#else
         for (uint32_t i = 0; i < max_steps && !cpu_.halted; ++i) {
             if (!StepOne()) {
                 return false;
@@ -708,6 +713,7 @@ bool RecompRuntime::RunSlice(uint32_t max_steps, bool call_frame_tick) {
                 cpu_.hal->OnStepTick(cpu_);
             }
         }
+#endif
     } else {
         for (uint32_t i = 0; i < max_steps && !cpu_.halted; ++i) {
             auto it = lifted_funcs_.find(cpu_.eip);
@@ -729,6 +735,1299 @@ bool RecompRuntime::RunSlice(uint32_t max_steps, bool call_frame_tick) {
     }
     return !cpu_.halted;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+bool RecompRuntime::RunFastFlat32(uint32_t max_steps) {
+    enum LazyOp : uint8_t {
+        LF_NONE = 0,
+        LF_ADD32,
+        LF_ADD8,
+        LF_SUB32,
+        LF_SUB8,
+        LF_INC32,
+        LF_DEC32,
+        LF_LOGIC32,
+        LF_LOGIC8,
+    };
+
+    uint8_t* const mem = cpu_.mem;
+    const uint32_t mem_size = cpu_.mem_size;
+    if (__builtin_expect(!mem || mem_size <= 32u || cpu_.halted, 0)) {
+        cpu_.halted = true;
+        return false;
+    }
+    const uint32_t safe_eip = mem_size - 16u;
+    uint32_t* const regs = cpu_.regs;
+    uint32_t eip = cpu_.eip;
+
+    LazyOp lf_op = LF_NONE;
+    uint32_t lf_res = 0;
+    uint32_t lf_a = 0;
+    uint32_t lf_b = 0;
+
+    auto materialize_flags = [&]() {
+        if (lf_op == LF_NONE) return;
+        uint32_t f = cpu_.eflags;
+        switch (lf_op) {
+            case LF_ADD32: {
+                f &= ~kArithFlagsMask;
+                if (lf_res < lf_a) f |= FLAG_CF;
+                if (lf_res == 0) f |= FLAG_ZF;
+                if (lf_res & 0x80000000u) f |= FLAG_SF;
+                if (kParityEven[lf_res & 0xFFu]) f |= FLAG_PF;
+                if ((lf_a ^ lf_b ^ lf_res) & 0x10u) f |= FLAG_AF;
+                if (((lf_a ^ lf_res) & (lf_b ^ lf_res)) & 0x80000000u) f |= FLAG_OF;
+                break;
+            }
+            case LF_ADD8: {
+                f &= ~kArithFlagsMask;
+                uint32_t ua = lf_a & 0xFFu, ub = lf_b & 0xFFu, r = lf_res & 0xFFu;
+                if (ua + ub > 0xFFu) f |= FLAG_CF;
+                if (r == 0) f |= FLAG_ZF;
+                if (r & 0x80u) f |= FLAG_SF;
+                if (kParityEven[r]) f |= FLAG_PF;
+                if ((ua ^ ub ^ r) & 0x10u) f |= FLAG_AF;
+                if (((ua ^ r) & (ub ^ r)) & 0x80u) f |= FLAG_OF;
+                break;
+            }
+            case LF_SUB32: {
+                f &= ~kArithFlagsMask;
+                if (lf_a < lf_b) f |= FLAG_CF;
+                if (lf_res == 0) f |= FLAG_ZF;
+                if (lf_res & 0x80000000u) f |= FLAG_SF;
+                if (kParityEven[lf_res & 0xFFu]) f |= FLAG_PF;
+                if ((lf_a ^ lf_b ^ lf_res) & 0x10u) f |= FLAG_AF;
+                if (((lf_a ^ lf_b) & (lf_a ^ lf_res)) & 0x80000000u) f |= FLAG_OF;
+                break;
+            }
+            case LF_SUB8: {
+                f &= ~kArithFlagsMask;
+                uint32_t ua = lf_a & 0xFFu, ub = lf_b & 0xFFu, r = lf_res & 0xFFu;
+                if (ua < ub) f |= FLAG_CF;
+                if (r == 0) f |= FLAG_ZF;
+                if (r & 0x80u) f |= FLAG_SF;
+                if (kParityEven[r]) f |= FLAG_PF;
+                if ((ua ^ ub ^ r) & 0x10u) f |= FLAG_AF;
+                if (((ua ^ ub) & (ua ^ r)) & 0x80u) f |= FLAG_OF;
+                break;
+            }
+            case LF_INC32: {
+                f &= ~(FLAG_OF | FLAG_ZF | FLAG_SF | FLAG_PF | FLAG_AF);
+                if (lf_res == 0) f |= FLAG_ZF;
+                if (lf_res & 0x80000000u) f |= FLAG_SF;
+                if (kParityEven[lf_res & 0xFFu]) f |= FLAG_PF;
+                if ((lf_a ^ 1u ^ lf_res) & 0x10u) f |= FLAG_AF;
+                if (lf_res == 0x80000000u) f |= FLAG_OF;
+                break;
+            }
+            case LF_DEC32: {
+                f &= ~(FLAG_OF | FLAG_ZF | FLAG_SF | FLAG_PF | FLAG_AF);
+                if (lf_res == 0) f |= FLAG_ZF;
+                if (lf_res & 0x80000000u) f |= FLAG_SF;
+                if (kParityEven[lf_res & 0xFFu]) f |= FLAG_PF;
+                if ((lf_a ^ 1u ^ lf_res) & 0x10u) f |= FLAG_AF;
+                if (lf_a == 0x80000000u) f |= FLAG_OF;
+                break;
+            }
+            case LF_LOGIC32: {
+                f &= ~kLogicFlagsMask;
+                if (lf_res == 0) f |= FLAG_ZF;
+                if (lf_res & 0x80000000u) f |= FLAG_SF;
+                if (kParityEven[lf_res & 0xFFu]) f |= FLAG_PF;
+                break;
+            }
+            case LF_LOGIC8: {
+                f &= ~kLogicFlagsMask;
+                uint32_t r = lf_res & 0xFFu;
+                if (r == 0) f |= FLAG_ZF;
+                if (r & 0x80u) f |= FLAG_SF;
+                if (kParityEven[r]) f |= FLAG_PF;
+                break;
+            }
+            default:
+                break;
+        }
+        cpu_.eflags = f;
+        lf_op = LF_NONE;
+    };
+
+    auto sync_cf_only = [&]() {
+        switch (lf_op) {
+            case LF_NONE:
+            case LF_INC32:
+            case LF_DEC32:
+                return;
+            case LF_LOGIC32:
+            case LF_LOGIC8:
+                cpu_.eflags &= ~FLAG_CF;
+                return;
+            case LF_ADD32:
+                if (lf_res < lf_a) cpu_.eflags |= FLAG_CF;
+                else cpu_.eflags &= ~FLAG_CF;
+                return;
+            case LF_SUB32:
+                if (lf_a < lf_b) cpu_.eflags |= FLAG_CF;
+                else cpu_.eflags &= ~FLAG_CF;
+                return;
+            case LF_ADD8:
+                if ((lf_a & 0xFFu) + (lf_b & 0xFFu) > 0xFFu) cpu_.eflags |= FLAG_CF;
+                else cpu_.eflags &= ~FLAG_CF;
+                return;
+            case LF_SUB8:
+                if ((lf_a & 0xFFu) < (lf_b & 0xFFu)) cpu_.eflags |= FLAG_CF;
+                else cpu_.eflags &= ~FLAG_CF;
+                return;
+        }
+    };
+
+    auto eval_cond_fast = [&](uint8_t cc) -> bool {
+        if (lf_op != LF_NONE) {
+            if (cc == 0x4) return lf_res == 0;
+            if (cc == 0x5) return lf_res != 0;
+            if (lf_op == LF_SUB32) {
+                switch (cc) {
+                    case 0x2: return lf_a < lf_b;
+                    case 0x3: return lf_a >= lf_b;
+                    case 0x6: return lf_a <= lf_b;
+                    case 0x7: return lf_a > lf_b;
+                    case 0x8: return (lf_res & 0x80000000u) != 0;
+                    case 0x9: return (lf_res & 0x80000000u) == 0;
+                    case 0xC: return static_cast<int32_t>(lf_a) < static_cast<int32_t>(lf_b);
+                    case 0xD: return static_cast<int32_t>(lf_a) >= static_cast<int32_t>(lf_b);
+                    case 0xE: return static_cast<int32_t>(lf_a) <= static_cast<int32_t>(lf_b);
+                    case 0xF: return static_cast<int32_t>(lf_a) > static_cast<int32_t>(lf_b);
+                    default: break;
+                }
+            } else if (lf_op == LF_SUB8) {
+                uint8_t ua = static_cast<uint8_t>(lf_a), ub = static_cast<uint8_t>(lf_b);
+                switch (cc) {
+                    case 0x2: return ua < ub;
+                    case 0x3: return ua >= ub;
+                    case 0x6: return ua <= ub;
+                    case 0x7: return ua > ub;
+                    case 0x8: return (lf_res & 0x80u) != 0;
+                    case 0x9: return (lf_res & 0x80u) == 0;
+                    case 0xC: return static_cast<int8_t>(ua) < static_cast<int8_t>(ub);
+                    case 0xD: return static_cast<int8_t>(ua) >= static_cast<int8_t>(ub);
+                    case 0xE: return static_cast<int8_t>(ua) <= static_cast<int8_t>(ub);
+                    case 0xF: return static_cast<int8_t>(ua) > static_cast<int8_t>(ub);
+                    default: break;
+                }
+            } else if (lf_op == LF_LOGIC32) {
+                switch (cc) {
+                    case 0x2: return false;
+                    case 0x3: return true;
+                    case 0x6: return lf_res == 0;
+                    case 0x7: return lf_res != 0;
+                    case 0x8: return (lf_res & 0x80000000u) != 0;
+                    case 0x9: return (lf_res & 0x80000000u) == 0;
+                    case 0xC: return static_cast<int32_t>(lf_res) < 0;
+                    case 0xD: return static_cast<int32_t>(lf_res) >= 0;
+                    case 0xE: return static_cast<int32_t>(lf_res) <= 0;
+                    case 0xF: return static_cast<int32_t>(lf_res) > 0;
+                    default: break;
+                }
+            } else if (lf_op == LF_LOGIC8) {
+                int8_t sr = static_cast<int8_t>(lf_res & 0xFFu);
+                switch (cc) {
+                    case 0x2: return false;
+                    case 0x3: return true;
+                    case 0x6: return sr == 0;
+                    case 0x7: return sr != 0;
+                    case 0x8: return sr < 0;
+                    case 0x9: return sr >= 0;
+                    case 0xC: return sr < 0;
+                    case 0xD: return sr >= 0;
+                    case 0xE: return sr <= 0;
+                    case 0xF: return sr > 0;
+                    default: break;
+                }
+            } else if (cc == 0x8) {
+                if (lf_op == LF_ADD8) return (lf_res & 0x80u) != 0;
+                return (lf_res & 0x80000000u) != 0;
+            } else if (cc == 0x9) {
+                if (lf_op == LF_ADD8) return (lf_res & 0x80u) == 0;
+                return (lf_res & 0x80000000u) == 0;
+            }
+            materialize_flags();
+        }
+        return EvalCond(cpu_, cc);
+    };
+
+    auto rd32 = [&](uint32_t addr) -> uint32_t {
+        if (__builtin_expect(addr + 4u <= mem_size, 1)) {
+            uint32_t v;
+            std::memcpy(&v, mem + addr, 4);
+            return v;
+        }
+        return cpu_.read32(addr);
+    };
+    auto rd16 = [&](uint32_t addr) -> uint16_t {
+        if (__builtin_expect(addr + 2u <= mem_size, 1)) {
+            uint16_t v;
+            std::memcpy(&v, mem + addr, 2);
+            return v;
+        }
+        return cpu_.read16(addr);
+    };
+    auto rd8 = [&](uint32_t addr) -> uint8_t {
+        if (__builtin_expect(addr < mem_size, 1)) return mem[addr];
+        return cpu_.read8(addr);
+    };
+    auto wr32 = [&](uint32_t addr, uint32_t v) {
+        if (__builtin_expect(addr + 4u <= mem_size && (addr - 0xA0000u) >= 0x20000u, 1)) {
+            std::memcpy(mem + addr, &v, 4);
+        } else {
+            cpu_.write32(addr, v);
+        }
+    };
+    auto wr16 = [&](uint32_t addr, uint16_t v) {
+        if (__builtin_expect(addr + 2u <= mem_size && (addr - 0xA0000u) >= 0x20000u, 1)) {
+            std::memcpy(mem + addr, &v, 2);
+        } else {
+            cpu_.write16(addr, v);
+        }
+    };
+    auto wr8 = [&](uint32_t addr, uint8_t v) {
+        if (__builtin_expect(addr < mem_size && (addr - 0xA0000u) >= 0x20000u, 1)) {
+            mem[addr] = v;
+        } else {
+            cpu_.write8(addr, v);
+        }
+    };
+    auto f32 = [&]() -> uint32_t {
+        uint32_t v;
+        std::memcpy(&v, mem + eip, 4);
+        eip += 4;
+        return v;
+    };
+    auto f16 = [&]() -> uint16_t {
+        uint16_t v;
+        std::memcpy(&v, mem + eip, 2);
+        eip += 2;
+        return v;
+    };
+    auto get_r8 = [&](uint8_t idx) -> uint8_t {
+        if (idx < 4) return static_cast<uint8_t>(regs[idx] & 0xFFu);
+        return static_cast<uint8_t>((regs[idx - 4] >> 8) & 0xFFu);
+    };
+    auto set_r8 = [&](uint8_t idx, uint8_t v) {
+        if (idx < 4) regs[idx] = (regs[idx] & 0xFFFFFF00u) | v;
+        else regs[idx - 4] = (regs[idx - 4] & 0xFFFF00FFu) | (static_cast<uint32_t>(v) << 8);
+    };
+    auto decode_ea32 = [&](uint8_t mrm) -> uint32_t {
+        uint8_t mod = mrm >> 6;
+        uint8_t rm = mrm & 7;
+        uint32_t addr = 0;
+        if (rm == 4) {
+            uint8_t sib = mem[eip++];
+            uint8_t scale = (sib >> 6) & 3;
+            uint8_t index = (sib >> 3) & 7;
+            uint8_t base = sib & 7;
+            if (base == 5 && mod == 0) {
+                addr = f32();
+            } else {
+                addr = regs[base];
+            }
+            if (index != 4) addr += regs[index] << scale;
+        } else if (mod == 0 && rm == 5) {
+            return f32();
+        } else {
+            addr = regs[rm];
+        }
+        if (mod == 1) addr += static_cast<int32_t>(static_cast<int8_t>(mem[eip++]));
+        else if (mod == 2) addr += f32();
+        return addr;
+    };
+
+    static const void* const kDispatch[256] = {
+        // 0x00..0x0F
+        &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_slow,
+        &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_0F,
+        // 0x10..0x1F (ADC/SBB -> slow)
+        &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow, &&L_slow,
+        &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow, &&L_slow,
+        // 0x20..0x2F (AND/SUB)
+        &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_slow,
+        &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_slow,
+        // 0x30..0x3F (XOR/CMP)
+        &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_slow,
+        &&L_alu8,  &&L_alu32, &&L_alu8,  &&L_alu32, &&L_alu8i, &&L_alu32i, &&L_slow, &&L_slow,
+        // 0x40..0x4F (INC/DEC r32)
+        &&L_inc32, &&L_inc32, &&L_inc32, &&L_inc32, &&L_inc32, &&L_inc32,  &&L_inc32, &&L_inc32,
+        &&L_dec32, &&L_dec32, &&L_dec32, &&L_dec32, &&L_dec32, &&L_dec32,  &&L_dec32, &&L_dec32,
+        // 0x50..0x5F (PUSH/POP r32)
+        &&L_push32,&&L_push32,&&L_push32,&&L_push32,&&L_push32,&&L_push32, &&L_push32,&&L_push32,
+        &&L_pop32, &&L_pop32, &&L_pop32, &&L_pop32, &&L_pop32, &&L_pop32,  &&L_pop32, &&L_pop32,
+        // 0x60..0x6F
+        &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_66,    &&L_slow,
+        &&L_68,    &&L_69,    &&L_6A,    &&L_6B,    &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        // 0x70..0x7F (Jcc short)
+        &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,   &&L_jcc8,  &&L_jcc8,
+        &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,  &&L_jcc8,   &&L_jcc8,  &&L_jcc8,
+        // 0x80..0x8F
+        &&L_80,    &&L_81,    &&L_80,    &&L_83,    &&L_84,    &&L_85,     &&L_86,    &&L_87,
+        &&L_88,    &&L_89,    &&L_8A,    &&L_8B,    &&L_slow,  &&L_8D,     &&L_slow,  &&L_8F,
+        // 0x90..0x9F
+        &&L_90,    &&L_xchg32,&&L_xchg32,&&L_xchg32,&&L_xchg32,&&L_xchg32, &&L_xchg32,&&L_xchg32,
+        &&L_98,    &&L_99,    &&L_slow,  &&L_90,    &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        // 0xA0..0xAF
+        &&L_A0,    &&L_A1,    &&L_A2,    &&L_A3,    &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        &&L_A8,    &&L_A9,    &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        // 0xB0..0xBF
+        &&L_mov8i, &&L_mov8i, &&L_mov8i, &&L_mov8i, &&L_mov8i, &&L_mov8i,  &&L_mov8i, &&L_mov8i,
+        &&L_mov32i,&&L_mov32i,&&L_mov32i,&&L_mov32i,&&L_mov32i,&&L_mov32i, &&L_mov32i,&&L_mov32i,
+        // 0xC0..0xCF
+        &&L_sh8,   &&L_sh32,  &&L_C2,    &&L_C3,    &&L_slow,  &&L_slow,   &&L_C6,    &&L_C7,
+        &&L_slow,  &&L_C9,    &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        // 0xD0..0xDF
+        &&L_sh8,   &&L_sh32,  &&L_sh8,   &&L_sh32,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        // 0xE0..0xEF
+        &&L_slow,  &&L_slow,  &&L_E2,    &&L_slow,  &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        &&L_E8,    &&L_E9,    &&L_slow,  &&L_EB,    &&L_slow,  &&L_slow,   &&L_slow,  &&L_slow,
+        // 0xF0..0xFF
+        &&L_slow,  &&L_slow,  &&L_slow,  &&L_F3,    &&L_slow,  &&L_slow,   &&L_F6,    &&L_F7,
+        &&L_F8,    &&L_F9,    &&L_slow,  &&L_slow,  &&L_FC,    &&L_FD,     &&L_slow,  &&L_FF,
+    };
+
+    uint32_t remaining = max_steps;
+    uint32_t batch_size = 0;
+    uint32_t tick_rem = 0;
+    uint8_t op = 0;
+
+#define DISPATCH_NEXT()                                        \
+    do {                                                       \
+        if (__builtin_expect(--tick_rem == 0, 0)) goto L_tick; \
+        op = mem[eip++];                                       \
+        goto *kDispatch[op];                                   \
+    } while (0)
+
+#define CHECK_EIP_AND_NEXT()                                   \
+    do {                                                       \
+        if (__builtin_expect(eip >= safe_eip, 0)) {            \
+            --tick_rem;                                        \
+            goto L_tick;                                       \
+        }                                                      \
+        DISPATCH_NEXT();                                       \
+    } while (0)
+
+L_start_batch:
+    if (remaining == 0 || cpu_.halted) goto L_exit;
+    // If any flat segment base is non-zero (e.g. HMI driver CS=0110) or near memory end, run StepOne() until flat
+    if (__builtin_expect((cpu_.seg_base[0] | cpu_.seg_base[1] | cpu_.seg_base[2] | cpu_.seg_base[3]) != 0 ||
+                         eip >= safe_eip, 0)) {
+        materialize_flags();
+        cpu_.eip = eip;
+        uint32_t run_n = std::min<uint32_t>(remaining, 4096u);
+        uint32_t done = 0;
+        while (done < run_n && !cpu_.halted) {
+            if (!StepOne()) return false;
+            done++;
+            if ((cpu_.seg_base[0] | cpu_.seg_base[1] | cpu_.seg_base[2] | cpu_.seg_base[3]) == 0 &&
+                cpu_.eip < safe_eip) {
+                break;
+            }
+        }
+        remaining -= done;
+        eip = cpu_.eip;
+        if (done == 4096u && cpu_.hal && !cpu_.halted) {
+            cpu_.hal->OnStepTick(cpu_);
+            eip = cpu_.eip;
+        }
+        goto L_start_batch;
+    }
+
+    batch_size = std::min<uint32_t>(remaining, 4096u);
+    tick_rem = batch_size + 1u;
+    DISPATCH_NEXT();
+
+L_tick: {
+    uint32_t executed = batch_size - tick_rem;
+    cpu_.cycle_count += executed;
+    remaining -= executed;
+    cpu_.eip = eip;
+    materialize_flags();
+    if (tick_rem == 0 && cpu_.hal && !cpu_.halted) {
+        cpu_.hal->OnStepTick(cpu_);
+        eip = cpu_.eip;
+    }
+    goto L_start_batch;
+}
+
+L_slow: {
+    uint32_t fast_done = batch_size - tick_rem;
+    cpu_.cycle_count += fast_done; // StepOne adds +1 for the current instruction
+    uint32_t total_done = fast_done + 1u;
+    remaining = (remaining > total_done) ? (remaining - total_done) : 0u;
+    uint32_t left_in_batch = (tick_rem > 0u) ? (tick_rem - 1u) : 0u;
+    cpu_.eip = eip - 1u;
+    materialize_flags();
+    if (!StepOne()) return false;
+    eip = cpu_.eip;
+    if (__builtin_expect(cpu_.halted || remaining == 0u, 0)) goto L_exit;
+    if (__builtin_expect(left_in_batch == 0u, 0)) {
+        if (cpu_.hal) {
+            cpu_.hal->OnStepTick(cpu_);
+            eip = cpu_.eip;
+        }
+        goto L_start_batch;
+    }
+    if (__builtin_expect((cpu_.seg_base[0] | cpu_.seg_base[1] | cpu_.seg_base[2] | cpu_.seg_base[3]) != 0 ||
+                         eip >= safe_eip, 0)) {
+        goto L_start_batch;
+    }
+    batch_size = left_in_batch;
+    tick_rem = left_in_batch;
+    op = mem[eip++];
+    goto *kDispatch[op];
+}
+
+L_90:
+    DISPATCH_NEXT();
+
+L_inc32: {
+    sync_cf_only();
+    int r = op & 7;
+    lf_a = regs[r];
+    lf_res = lf_a + 1u;
+    regs[r] = lf_res;
+    lf_op = LF_INC32;
+    DISPATCH_NEXT();
+}
+
+L_dec32: {
+    sync_cf_only();
+    int r = op & 7;
+    lf_a = regs[r];
+    lf_res = lf_a - 1u;
+    regs[r] = lf_res;
+    lf_op = LF_DEC32;
+    DISPATCH_NEXT();
+}
+
+L_push32: {
+    uint32_t sp = regs[4] - 4u;
+    regs[4] = sp;
+    wr32(sp, regs[op & 7]);
+    DISPATCH_NEXT();
+}
+
+L_pop32: {
+    uint32_t sp = regs[4];
+    regs[4] = sp + 4u;
+    regs[op & 7] = rd32(sp);
+    DISPATCH_NEXT();
+}
+
+L_68: {
+    uint32_t imm = f32();
+    uint32_t sp = regs[4] - 4u;
+    regs[4] = sp;
+    wr32(sp, imm);
+    DISPATCH_NEXT();
+}
+
+L_6A: {
+    uint32_t imm = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(mem[eip++])));
+    uint32_t sp = regs[4] - 4u;
+    regs[4] = sp;
+    wr32(sp, imm);
+    DISPATCH_NEXT();
+}
+
+L_mov8i:
+    set_r8(op & 7, mem[eip++]);
+    DISPATCH_NEXT();
+
+L_mov32i:
+    regs[op & 7] = f32();
+    DISPATCH_NEXT();
+
+L_88: { // MOV r/m8, r8
+    uint8_t mrm = mem[eip++];
+    uint8_t val = get_r8((mrm >> 3) & 7);
+    if ((mrm >> 6) == 3) set_r8(mrm & 7, val);
+    else wr8(decode_ea32(mrm), val);
+    DISPATCH_NEXT();
+}
+
+L_89: { // MOV r/m32, r32
+    uint8_t mrm = mem[eip++];
+    uint32_t val = regs[(mrm >> 3) & 7];
+    if ((mrm >> 6) == 3) regs[mrm & 7] = val;
+    else wr32(decode_ea32(mrm), val);
+    DISPATCH_NEXT();
+}
+
+L_8A: { // MOV r8, r/m8 (+ exact fusion for unrolled 12-byte LUT span copy: 8A 06 46 8A 80 <disp32> 88 07 47)
+    uint8_t mrm = mem[eip++];
+    if (__builtin_expect(mrm == 0x06 && eip + 10u < safe_eip &&
+                         mem[eip] == 0x46 && mem[eip + 1] == 0x8A && mem[eip + 2] == 0x80 &&
+                         mem[eip + 7] == 0x88 && mem[eip + 8] == 0x07 && mem[eip + 9] == 0x47, 0)) {
+        uint32_t disp;
+        std::memcpy(&disp, mem + eip + 3, 4);
+        uint32_t lut_base = (regs[0] & 0xFFFFFF00u) + disp;
+        uint32_t s = regs[6];
+        uint32_t d = regs[7];
+        if (lut_base + 256u <= mem_size && s < mem_size && d < mem_size &&
+            (d - 0xA0000u) >= 0x20000u) {
+            const uint8_t* __restrict lut = mem + lut_base;
+            uint32_t runs = 0;
+            uint32_t max_runs = (tick_rem > 5u) ? (tick_rem / 5u) : 1u;
+            uint32_t cur_eip = eip - 2u; // points to 0x8A of current 12-byte block
+            uint8_t last_al = 0;
+            while (runs < max_runs && cur_eip + 12u <= safe_eip && s < mem_size && d < mem_size &&
+                   (d - 0xA0000u) >= 0x20000u &&
+                   mem[cur_eip] == 0x8A && mem[cur_eip + 1] == 0x06 &&
+                   mem[cur_eip + 2] == 0x46 && mem[cur_eip + 3] == 0x8A && mem[cur_eip + 4] == 0x80 &&
+                   mem[cur_eip + 9] == 0x88 && mem[cur_eip + 10] == 0x07 && mem[cur_eip + 11] == 0x47) {
+                uint32_t d2;
+                std::memcpy(&d2, mem + cur_eip + 5, 4);
+                if (d2 != disp) break;
+                if (__builtin_expect(d >= lut_base && d < lut_base + 256u, 0)) break;
+                last_al = lut[mem[s++]];
+                mem[d++] = last_al;
+                cur_eip += 12u;
+                runs++;
+            }
+            if (runs > 0) {
+                sync_cf_only();
+                regs[0] = (regs[0] & 0xFFFFFF00u) | last_al;
+                regs[6] = s;
+                regs[7] = d;
+                lf_a = d - 1u;
+                lf_res = d;
+                lf_op = LF_INC32;
+                eip = cur_eip;
+                // Account for the (5*runs - 1) additional instructions (DISPATCH_NEXT accounts for 1)
+                uint32_t extra = runs * 5u - 1u;
+                if (tick_rem > extra) tick_rem -= extra;
+                else tick_rem = 1u;
+                CHECK_EIP_AND_NEXT();
+            }
+        }
+    }
+    uint8_t val = ((mrm >> 6) == 3) ? get_r8(mrm & 7) : rd8(decode_ea32(mrm));
+    set_r8((mrm >> 3) & 7, val);
+    DISPATCH_NEXT();
+}
+
+L_86: { // XCHG r/m8, r8
+    uint8_t mrm = mem[eip++];
+    uint8_t reg = (mrm >> 3) & 7;
+    if ((mrm >> 6) == 3) {
+        uint8_t a = get_r8(mrm & 7);
+        set_r8(mrm & 7, get_r8(reg));
+        set_r8(reg, a);
+    } else {
+        uint32_t addr = decode_ea32(mrm);
+        uint8_t a = rd8(addr);
+        wr8(addr, get_r8(reg));
+        set_r8(reg, a);
+    }
+    DISPATCH_NEXT();
+}
+
+L_87: { // XCHG r/m32, r32
+    uint8_t mrm = mem[eip++];
+    uint8_t reg = (mrm >> 3) & 7;
+    if ((mrm >> 6) == 3) {
+        uint32_t a = regs[mrm & 7];
+        regs[mrm & 7] = regs[reg];
+        regs[reg] = a;
+    } else {
+        uint32_t addr = decode_ea32(mrm);
+        uint32_t a = rd32(addr);
+        wr32(addr, regs[reg]);
+        regs[reg] = a;
+    }
+    DISPATCH_NEXT();
+}
+
+L_xchg32: { // XCHG EAX, r32 (0x91..0x97)
+    int r = op - 0x90;
+    uint32_t t = regs[0];
+    regs[0] = regs[r];
+    regs[r] = t;
+    DISPATCH_NEXT();
+}
+
+L_8F: { // POP r/m32
+    uint8_t mrm = mem[eip++];
+    uint32_t sp = regs[4];
+    uint32_t v = rd32(sp);
+    regs[4] = sp + 4u;
+    if ((mrm >> 6) == 3) regs[mrm & 7] = v;
+    else wr32(decode_ea32(mrm), v);
+    DISPATCH_NEXT();
+}
+
+L_66: { // Fast path for most frequent 16-bit operand-size instructions
+    uint8_t op16b = mem[eip++];
+    if (op16b == 0x89) { // MOV r/m16, r16
+        uint8_t mrm = mem[eip++];
+        uint16_t val = static_cast<uint16_t>(regs[(mrm >> 3) & 7] & 0xFFFFu);
+        if ((mrm >> 6) == 3) regs[mrm & 7] = (regs[mrm & 7] & 0xFFFF0000u) | val;
+        else wr16(decode_ea32(mrm), val);
+        DISPATCH_NEXT();
+    }
+    if (op16b == 0x8B) { // MOV r16, r/m16
+        uint8_t mrm = mem[eip++];
+        uint16_t val = ((mrm >> 6) == 3) ? static_cast<uint16_t>(regs[mrm & 7] & 0xFFFFu) : rd16(decode_ea32(mrm));
+        int reg = (mrm >> 3) & 7;
+        regs[reg] = (regs[reg] & 0xFFFF0000u) | val;
+        DISPATCH_NEXT();
+    }
+    if (op16b >= 0xB8 && op16b <= 0xBF) { // MOV r16, imm16
+        int r = op16b - 0xB8;
+        regs[r] = (regs[r] & 0xFFFF0000u) | f16();
+        DISPATCH_NEXT();
+    }
+    if (op16b == 0xC7) { // MOV r/m16, imm16
+        uint8_t mrm = mem[eip++];
+        if ((mrm >> 6) == 3) {
+            uint16_t imm = f16();
+            regs[mrm & 7] = (regs[mrm & 7] & 0xFFFF0000u) | imm;
+        } else {
+            uint32_t addr = decode_ea32(mrm);
+            wr16(addr, f16());
+        }
+        DISPATCH_NEXT();
+    }
+    if (op16b == 0xA1) { regs[0] = (regs[0] & 0xFFFF0000u) | rd16(f32()); DISPATCH_NEXT(); }
+    if (op16b == 0xA3) { wr16(f32(), static_cast<uint16_t>(regs[0] & 0xFFFFu)); DISPATCH_NEXT(); }
+    eip--; // rewind op16b so L_slow sees 0x66
+    goto L_slow;
+}
+
+L_sh8: { // 0xC0, 0xD0, 0xD2 (SHL/SHR/SAR r/m8)
+    uint32_t save_eip = eip;
+    uint8_t mrm = mem[eip++];
+    uint8_t kind = (mrm >> 3) & 7;
+    if (__builtin_expect(kind != 4 && kind != 5 && kind != 7, 0)) { eip = save_eip; goto L_slow; }
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint8_t v = is_mem ? rd8(addr = decode_ea32(mrm)) : get_r8(mrm & 7);
+    uint8_t cnt = (op == 0xC0) ? (mem[eip++] & 31u) : ((op == 0xD0) ? 1u : static_cast<uint8_t>(regs[1] & 31u));
+    if (cnt != 0) {
+        uint8_t res = 0;
+        bool cf = false;
+        bool of = false;
+        if (kind == 4) {
+            cf = (cnt <= 8u) ? (((v >> (8u - cnt)) & 1u) != 0) : false;
+            res = (cnt < 8u) ? static_cast<uint8_t>(v << cnt) : 0u;
+            of = (((res >> 7) ^ (cf ? 1u : 0u)) != 0);
+        } else if (kind == 5) {
+            cf = (cnt <= 8u) ? (((v >> (cnt - 1u)) & 1u) != 0) : false;
+            res = (cnt < 8u) ? static_cast<uint8_t>(v >> cnt) : 0u;
+            of = (v & 0x80u) != 0;
+        } else {
+            int8_t sv = static_cast<int8_t>(v);
+            cf = (cnt <= 8u) ? (((v >> (cnt - 1u)) & 1u) != 0) : ((sv < 0));
+            res = (cnt < 8u) ? static_cast<uint8_t>(sv >> cnt) : ((sv < 0) ? 0xFFu : 0x00u);
+            of = false;
+        }
+        if (is_mem) wr8(addr, res);
+        else set_r8(mrm & 7, res);
+        uint32_t f = cpu_.eflags & ~kLogicFlagsMask;
+        if (cf) f |= FLAG_CF;
+        if (cnt == 1u && of) f |= FLAG_OF;
+        if (res == 0) f |= FLAG_ZF;
+        if (res & 0x80u) f |= FLAG_SF;
+        if (kParityEven[res]) f |= FLAG_PF;
+        cpu_.eflags = f;
+        lf_op = LF_NONE;
+    }
+    DISPATCH_NEXT();
+}
+
+L_F6: { // Group 3 (8-bit TEST/NOT/NEG/MUL/IMUL/DIV/IDIV)
+    uint32_t save_eip = eip;
+    uint8_t mrm = mem[eip++];
+    uint8_t kind = (mrm >> 3) & 7;
+    if (__builtin_expect(kind >= 4, 0)) { eip = save_eip; goto L_slow; }
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint8_t v = is_mem ? rd8(addr = decode_ea32(mrm)) : get_r8(mrm & 7);
+    if (kind <= 1) {
+        lf_res = v & mem[eip++];
+        lf_op = LF_LOGIC8;
+    } else if (kind == 2) {
+        uint8_t r = static_cast<uint8_t>(~v);
+        if (is_mem) wr8(addr, r); else set_r8(mrm & 7, r);
+    } else {
+        uint8_t r = static_cast<uint8_t>(0u - v);
+        if (is_mem) wr8(addr, r); else set_r8(mrm & 7, r);
+        lf_a = 0; lf_b = v; lf_res = r; lf_op = LF_SUB8;
+    }
+    DISPATCH_NEXT();
+}
+
+L_F7: { // Group 3 (32-bit TEST/NOT/NEG/MUL/IMUL/DIV/IDIV)
+    uint8_t mrm = mem[eip++];
+    uint8_t kind = (mrm >> 3) & 7;
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint32_t v = is_mem ? rd32(addr = decode_ea32(mrm)) : regs[mrm & 7];
+    switch (kind) {
+        case 0: case 1:
+            lf_res = v & f32();
+            lf_op = LF_LOGIC32;
+            break;
+        case 2:
+            if (is_mem) wr32(addr, ~v); else regs[mrm & 7] = ~v;
+            break;
+        case 3: {
+            uint32_t r = 0u - v;
+            if (is_mem) wr32(addr, r); else regs[mrm & 7] = r;
+            lf_a = 0; lf_b = v; lf_res = r; lf_op = LF_SUB32;
+            break;
+        }
+        case 4: { // MUL r/m32
+            uint64_t p = static_cast<uint64_t>(regs[0]) * static_cast<uint64_t>(v);
+            regs[0] = static_cast<uint32_t>(p);
+            regs[2] = static_cast<uint32_t>(p >> 32);
+            materialize_flags();
+            if (regs[2] != 0) cpu_.eflags |= (FLAG_CF | FLAG_OF);
+            else cpu_.eflags &= ~(FLAG_CF | FLAG_OF);
+            break;
+        }
+        case 5: { // IMUL r/m32
+            int64_t p = static_cast<int64_t>(static_cast<int32_t>(regs[0])) *
+                        static_cast<int64_t>(static_cast<int32_t>(v));
+            regs[0] = static_cast<uint32_t>(p);
+            regs[2] = static_cast<uint32_t>(p >> 32);
+            materialize_flags();
+            if (p != static_cast<int32_t>(p)) cpu_.eflags |= (FLAG_CF | FLAG_OF);
+            else cpu_.eflags &= ~(FLAG_CF | FLAG_OF);
+            break;
+        }
+        case 6: // DIV r/m32
+            if (v != 0) {
+                uint64_t num = (static_cast<uint64_t>(regs[2]) << 32) | regs[0];
+                regs[0] = static_cast<uint32_t>(num / v);
+                regs[2] = static_cast<uint32_t>(num % v);
+            }
+            break;
+        case 7: // IDIV r/m32
+            if (v != 0) {
+                int64_t num = (static_cast<int64_t>(static_cast<int32_t>(regs[2])) << 32) | regs[0];
+                int32_t den = static_cast<int32_t>(v);
+                regs[0] = static_cast<uint32_t>(num / den);
+                regs[2] = static_cast<uint32_t>(num % den);
+            }
+            break;
+    }
+    DISPATCH_NEXT();
+}
+
+L_F8:
+    materialize_flags();
+    cpu_.eflags &= ~FLAG_CF;
+    DISPATCH_NEXT();
+
+L_F9:
+    materialize_flags();
+    cpu_.eflags |= FLAG_CF;
+    DISPATCH_NEXT();
+
+L_FC:
+    cpu_.eflags &= ~FLAG_DF;
+    DISPATCH_NEXT();
+
+L_FD:
+    cpu_.eflags |= FLAG_DF;
+    DISPATCH_NEXT();
+
+L_8B: { // MOV r32, r/m32
+    uint8_t mrm = mem[eip++];
+    uint32_t val = ((mrm >> 6) == 3) ? regs[mrm & 7] : rd32(decode_ea32(mrm));
+    regs[(mrm >> 3) & 7] = val;
+    DISPATCH_NEXT();
+}
+
+L_8D: { // LEA r32, [mem]
+    uint8_t mrm = mem[eip++];
+    regs[(mrm >> 3) & 7] = decode_ea32(mrm);
+    DISPATCH_NEXT();
+}
+
+L_A0:
+    set_r8(0, rd8(f32()));
+    DISPATCH_NEXT();
+
+L_A1:
+    regs[0] = rd32(f32());
+    DISPATCH_NEXT();
+
+L_A2:
+    wr8(f32(), static_cast<uint8_t>(regs[0] & 0xFFu));
+    DISPATCH_NEXT();
+
+L_A3:
+    wr32(f32(), regs[0]);
+    DISPATCH_NEXT();
+
+L_C6: { // MOV r/m8, imm8
+    uint8_t mrm = mem[eip++];
+    if ((mrm >> 6) == 3) {
+        uint8_t imm = mem[eip++];
+        set_r8(mrm & 7, imm);
+    } else {
+        uint32_t addr = decode_ea32(mrm);
+        uint8_t imm = mem[eip++];
+        wr8(addr, imm);
+    }
+    DISPATCH_NEXT();
+}
+
+L_C7: { // MOV r/m32, imm32
+    uint8_t mrm = mem[eip++];
+    if ((mrm >> 6) == 3) {
+        regs[mrm & 7] = f32();
+    } else {
+        uint32_t addr = decode_ea32(mrm);
+        uint32_t imm = f32();
+        wr32(addr, imm);
+    }
+    DISPATCH_NEXT();
+}
+
+L_98:
+    regs[0] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(regs[0] & 0xFFFFu)));
+    DISPATCH_NEXT();
+
+L_99:
+    regs[2] = (regs[0] & 0x80000000u) ? 0xFFFFFFFFu : 0x00000000u;
+    DISPATCH_NEXT();
+
+L_C9: { // LEAVE
+    uint32_t sp = regs[5];
+    regs[5] = rd32(sp);
+    regs[4] = sp + 4u;
+    DISPATCH_NEXT();
+}
+
+L_alu32: { // ADD(0), OR(1), AND(4), SUB(5), XOR(6), CMP(7) r/m32, r32 | r32, r/m32
+    uint8_t kind = (op >> 3) & 7;
+    bool dir_reg = (op & 2) != 0;
+    uint8_t mrm = mem[eip++];
+    uint8_t reg = (mrm >> 3) & 7;
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint32_t rmv = is_mem ? rd32(addr = decode_ea32(mrm)) : regs[mrm & 7];
+    uint32_t a = dir_reg ? regs[reg] : rmv;
+    uint32_t b = dir_reg ? rmv : regs[reg];
+    uint32_t r = 0;
+    switch (kind) {
+        case 0: r = a + b; lf_a = a; lf_b = b; lf_res = r; lf_op = LF_ADD32; break;
+        case 1: r = a | b; lf_res = r; lf_op = LF_LOGIC32; break;
+        case 4: r = a & b; lf_res = r; lf_op = LF_LOGIC32; break;
+        case 5: r = a - b; lf_a = a; lf_b = b; lf_res = r; lf_op = LF_SUB32; break;
+        case 6: r = a ^ b; lf_res = r; lf_op = LF_LOGIC32; break;
+        case 7: lf_a = a; lf_b = b; lf_res = a - b; lf_op = LF_SUB32; DISPATCH_NEXT();
+        default: break;
+    }
+    if (dir_reg) regs[reg] = r;
+    else if (is_mem) wr32(addr, r);
+    else regs[mrm & 7] = r;
+    DISPATCH_NEXT();
+}
+
+L_alu8: {
+    uint8_t kind = (op >> 3) & 7;
+    bool dir_reg = (op & 2) != 0;
+    uint8_t mrm = mem[eip++];
+    uint8_t reg = (mrm >> 3) & 7;
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint8_t rmv = is_mem ? rd8(addr = decode_ea32(mrm)) : get_r8(mrm & 7);
+    uint8_t a = dir_reg ? get_r8(reg) : rmv;
+    uint8_t b = dir_reg ? rmv : get_r8(reg);
+    uint8_t r = 0;
+    switch (kind) {
+        case 0: r = static_cast<uint8_t>(a + b); lf_a = a; lf_b = b; lf_res = r; lf_op = LF_ADD8; break;
+        case 1: r = a | b; lf_res = r; lf_op = LF_LOGIC8; break;
+        case 4: r = a & b; lf_res = r; lf_op = LF_LOGIC8; break;
+        case 5: r = static_cast<uint8_t>(a - b); lf_a = a; lf_b = b; lf_res = r; lf_op = LF_SUB8; break;
+        case 6: r = a ^ b; lf_res = r; lf_op = LF_LOGIC8; break;
+        case 7: lf_a = a; lf_b = b; lf_res = static_cast<uint8_t>(a - b); lf_op = LF_SUB8; DISPATCH_NEXT();
+        default: break;
+    }
+    if (dir_reg) set_r8(reg, r);
+    else if (is_mem) wr8(addr, r);
+    else set_r8(mrm & 7, r);
+    DISPATCH_NEXT();
+}
+
+L_alu32i: {
+    uint8_t kind = (op >> 3) & 7;
+    uint32_t a = regs[0];
+    uint32_t b = f32();
+    switch (kind) {
+        case 0: regs[0] = lf_res = a + b; lf_a = a; lf_b = b; lf_op = LF_ADD32; break;
+        case 1: regs[0] = lf_res = a | b; lf_op = LF_LOGIC32; break;
+        case 4: regs[0] = lf_res = a & b; lf_op = LF_LOGIC32; break;
+        case 5: regs[0] = lf_res = a - b; lf_a = a; lf_b = b; lf_op = LF_SUB32; break;
+        case 6: regs[0] = lf_res = a ^ b; lf_op = LF_LOGIC32; break;
+        case 7: lf_a = a; lf_b = b; lf_res = a - b; lf_op = LF_SUB32; break;
+        default: break;
+    }
+    DISPATCH_NEXT();
+}
+
+L_alu8i: {
+    uint8_t kind = (op >> 3) & 7;
+    uint8_t a = static_cast<uint8_t>(regs[0] & 0xFFu);
+    uint8_t b = mem[eip++];
+    switch (kind) {
+        case 0: { uint8_t r = static_cast<uint8_t>(a + b); set_r8(0, r); lf_a = a; lf_b = b; lf_res = r; lf_op = LF_ADD8; break; }
+        case 1: { uint8_t r = a | b; set_r8(0, r); lf_res = r; lf_op = LF_LOGIC8; break; }
+        case 4: { uint8_t r = a & b; set_r8(0, r); lf_res = r; lf_op = LF_LOGIC8; break; }
+        case 5: { uint8_t r = static_cast<uint8_t>(a - b); set_r8(0, r); lf_a = a; lf_b = b; lf_res = r; lf_op = LF_SUB8; break; }
+        case 6: { uint8_t r = a ^ b; set_r8(0, r); lf_res = r; lf_op = LF_LOGIC8; break; }
+        case 7: lf_a = a; lf_b = b; lf_res = static_cast<uint8_t>(a - b); lf_op = LF_SUB8; break;
+        default: break;
+    }
+    DISPATCH_NEXT();
+}
+
+L_80: { // Group 1 r/m8, imm8
+    uint32_t save_eip = eip;
+    uint8_t mrm = mem[eip++];
+    uint8_t kind = (mrm >> 3) & 7;
+    if (__builtin_expect(kind == 2 || kind == 3, 0)) { eip = save_eip; goto L_slow; }
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint8_t a = is_mem ? rd8(addr = decode_ea32(mrm)) : get_r8(mrm & 7);
+    uint8_t b = mem[eip++];
+    uint8_t r = 0;
+    switch (kind) {
+        case 0: r = static_cast<uint8_t>(a + b); lf_a = a; lf_b = b; lf_res = r; lf_op = LF_ADD8; break;
+        case 1: r = a | b; lf_res = r; lf_op = LF_LOGIC8; break;
+        case 4: r = a & b; lf_res = r; lf_op = LF_LOGIC8; break;
+        case 5: r = static_cast<uint8_t>(a - b); lf_a = a; lf_b = b; lf_res = r; lf_op = LF_SUB8; break;
+        case 6: r = a ^ b; lf_res = r; lf_op = LF_LOGIC8; break;
+        case 7: lf_a = a; lf_b = b; lf_res = static_cast<uint8_t>(a - b); lf_op = LF_SUB8; DISPATCH_NEXT();
+        default: break;
+    }
+    if (is_mem) wr8(addr, r);
+    else set_r8(mrm & 7, r);
+    DISPATCH_NEXT();
+}
+
+L_81:
+L_83: { // Group 1 r/m32, imm32 / sign-extended imm8
+    uint32_t save_eip = eip;
+    uint8_t mrm = mem[eip++];
+    uint8_t kind = (mrm >> 3) & 7;
+    if (__builtin_expect(kind == 2 || kind == 3, 0)) { eip = save_eip; goto L_slow; }
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint32_t a = is_mem ? rd32(addr = decode_ea32(mrm)) : regs[mrm & 7];
+    uint32_t b = (op == 0x81) ? f32() : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(mem[eip++])));
+    uint32_t r = 0;
+    switch (kind) {
+        case 0: r = a + b; lf_a = a; lf_b = b; lf_res = r; lf_op = LF_ADD32; break;
+        case 1: r = a | b; lf_res = r; lf_op = LF_LOGIC32; break;
+        case 4: r = a & b; lf_res = r; lf_op = LF_LOGIC32; break;
+        case 5: r = a - b; lf_a = a; lf_b = b; lf_res = r; lf_op = LF_SUB32; break;
+        case 6: r = a ^ b; lf_res = r; lf_op = LF_LOGIC32; break;
+        case 7: lf_a = a; lf_b = b; lf_res = a - b; lf_op = LF_SUB32; DISPATCH_NEXT();
+        default: break;
+    }
+    if (is_mem) wr32(addr, r);
+    else regs[mrm & 7] = r;
+    DISPATCH_NEXT();
+}
+
+L_84: { // TEST r/m8, r8
+    uint8_t mrm = mem[eip++];
+    uint8_t a = ((mrm >> 6) == 3) ? get_r8(mrm & 7) : rd8(decode_ea32(mrm));
+    lf_res = a & get_r8((mrm >> 3) & 7);
+    lf_op = LF_LOGIC8;
+    DISPATCH_NEXT();
+}
+
+L_85: { // TEST r/m32, r32
+    uint8_t mrm = mem[eip++];
+    uint32_t a = ((mrm >> 6) == 3) ? regs[mrm & 7] : rd32(decode_ea32(mrm));
+    lf_res = a & regs[(mrm >> 3) & 7];
+    lf_op = LF_LOGIC32;
+    DISPATCH_NEXT();
+}
+
+L_A8:
+    lf_res = (regs[0] & 0xFFu) & mem[eip++];
+    lf_op = LF_LOGIC8;
+    DISPATCH_NEXT();
+
+L_A9:
+    lf_res = regs[0] & f32();
+    lf_op = LF_LOGIC32;
+    DISPATCH_NEXT();
+
+L_jcc8: {
+    int8_t rel = static_cast<int8_t>(mem[eip++]);
+    if (eval_cond_fast(op & 0x0F)) {
+        eip = static_cast<uint32_t>(static_cast<int64_t>(eip) + rel);
+        CHECK_EIP_AND_NEXT();
+    }
+    DISPATCH_NEXT();
+}
+
+L_EB: {
+    int8_t rel = static_cast<int8_t>(mem[eip++]);
+    eip = static_cast<uint32_t>(static_cast<int64_t>(eip) + rel);
+    CHECK_EIP_AND_NEXT();
+}
+
+L_E9: {
+    int32_t rel = static_cast<int32_t>(f32());
+    eip = static_cast<uint32_t>(static_cast<int64_t>(eip) + rel);
+    CHECK_EIP_AND_NEXT();
+}
+
+L_E2: { // LOOP rel8
+    int8_t rel = static_cast<int8_t>(mem[eip++]);
+    if (--regs[1] != 0) {
+        eip = static_cast<uint32_t>(static_cast<int64_t>(eip) + rel);
+        CHECK_EIP_AND_NEXT();
+    }
+    DISPATCH_NEXT();
+}
+
+L_E8: { // CALL rel32
+    int32_t rel = static_cast<int32_t>(f32());
+    uint32_t sp = regs[4] - 4u;
+    regs[4] = sp;
+    wr32(sp, eip);
+    eip = static_cast<uint32_t>(static_cast<int64_t>(eip) + rel);
+    CHECK_EIP_AND_NEXT();
+}
+
+L_C3: { // RET
+    uint32_t sp = regs[4];
+    regs[4] = sp + 4u;
+    eip = rd32(sp);
+    CHECK_EIP_AND_NEXT();
+}
+
+L_C2: { // RET imm16
+    uint16_t imm = f16();
+    uint32_t sp = regs[4];
+    regs[4] = sp + 4u + imm;
+    eip = rd32(sp);
+    CHECK_EIP_AND_NEXT();
+}
+
+L_sh32: { // 0xC1, 0xD1, 0xD3 (SHL/SHR/SAR r/m32)
+    uint32_t save_eip = eip;
+    uint8_t mrm = mem[eip++];
+    uint8_t kind = (mrm >> 3) & 7;
+    if (__builtin_expect(kind != 4 && kind != 5 && kind != 7, 0)) { eip = save_eip; goto L_slow; }
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint32_t v = is_mem ? rd32(addr = decode_ea32(mrm)) : regs[mrm & 7];
+    uint8_t cnt = (op == 0xC1) ? (mem[eip++] & 31u) : ((op == 0xD1) ? 1u : static_cast<uint8_t>(regs[1] & 31u));
+    if (cnt != 0) {
+        uint32_t res = 0;
+        bool cf = false;
+        bool of = false;
+        if (kind == 4) {
+            res = v << cnt;
+            cf = ((v >> (32u - cnt)) & 1u) != 0;
+            of = (((res >> 31) ^ (cf ? 1u : 0u)) != 0);
+        } else if (kind == 5) {
+            res = v >> cnt;
+            cf = ((v >> (cnt - 1u)) & 1u) != 0;
+            of = (v & 0x80000000u) != 0;
+        } else {
+            res = static_cast<uint32_t>(static_cast<int32_t>(v) >> cnt);
+            cf = ((v >> (cnt - 1u)) & 1u) != 0;
+            of = false;
+        }
+        if (is_mem) wr32(addr, res);
+        else regs[mrm & 7] = res;
+        uint32_t f = cpu_.eflags & ~kLogicFlagsMask;
+        if (cf) f |= FLAG_CF;
+        if (cnt == 1u && of) f |= FLAG_OF;
+        if (res == 0) f |= FLAG_ZF;
+        if (res & 0x80000000u) f |= FLAG_SF;
+        if (kParityEven[res & 0xFFu]) f |= FLAG_PF;
+        cpu_.eflags = f;
+        lf_op = LF_NONE;
+    }
+    DISPATCH_NEXT();
+}
+
+L_69:
+L_6B: { // IMUL r32, r/m32, imm32/imm8
+    uint8_t mrm = mem[eip++];
+    int32_t a = static_cast<int32_t>(((mrm >> 6) == 3) ? regs[mrm & 7] : rd32(decode_ea32(mrm)));
+    int32_t b = (op == 0x69) ? static_cast<int32_t>(f32()) : static_cast<int32_t>(static_cast<int8_t>(mem[eip++]));
+    int64_t p = static_cast<int64_t>(a) * static_cast<int64_t>(b);
+    regs[(mrm >> 3) & 7] = static_cast<uint32_t>(p);
+    materialize_flags();
+    bool ovf = (p != static_cast<int32_t>(p));
+    if (ovf) cpu_.eflags |= (FLAG_CF | FLAG_OF);
+    else cpu_.eflags &= ~(FLAG_CF | FLAG_OF);
+    DISPATCH_NEXT();
+}
+
+L_0F: {
+    uint8_t op2 = mem[eip++];
+    if (op2 >= 0x80 && op2 <= 0x8F) {
+        int32_t rel = static_cast<int32_t>(f32());
+        if (eval_cond_fast(op2 & 0x0F)) {
+            eip = static_cast<uint32_t>(static_cast<int64_t>(eip) + rel);
+            CHECK_EIP_AND_NEXT();
+        }
+        DISPATCH_NEXT();
+    }
+    if (op2 == 0xB6) { // MOVZX r32, r/m8
+        uint8_t mrm = mem[eip++];
+        uint32_t v = ((mrm >> 6) == 3) ? get_r8(mrm & 7) : rd8(decode_ea32(mrm));
+        regs[(mrm >> 3) & 7] = v;
+        DISPATCH_NEXT();
+    }
+    if (op2 == 0xB7) { // MOVZX r32, r/m16
+        uint8_t mrm = mem[eip++];
+        uint32_t v = ((mrm >> 6) == 3) ? (regs[mrm & 7] & 0xFFFFu) : rd16(decode_ea32(mrm));
+        regs[(mrm >> 3) & 7] = v;
+        DISPATCH_NEXT();
+    }
+    if (op2 == 0xBE) { // MOVSX r32, r/m8
+        uint8_t mrm = mem[eip++];
+        uint8_t raw = ((mrm >> 6) == 3) ? get_r8(mrm & 7) : rd8(decode_ea32(mrm));
+        regs[(mrm >> 3) & 7] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+        DISPATCH_NEXT();
+    }
+    if (op2 == 0xBF) { // MOVSX r32, r/m16
+        uint8_t mrm = mem[eip++];
+        uint16_t raw = ((mrm >> 6) == 3) ? static_cast<uint16_t>(regs[mrm & 7] & 0xFFFFu) : rd16(decode_ea32(mrm));
+        regs[(mrm >> 3) & 7] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+        DISPATCH_NEXT();
+    }
+    if (op2 == 0xAF) { // IMUL r32, r/m32
+        uint8_t mrm = mem[eip++];
+        uint8_t reg = (mrm >> 3) & 7;
+        int32_t a = static_cast<int32_t>(regs[reg]);
+        int32_t b = static_cast<int32_t>(((mrm >> 6) == 3) ? regs[mrm & 7] : rd32(decode_ea32(mrm)));
+        int64_t p = static_cast<int64_t>(a) * static_cast<int64_t>(b);
+        regs[reg] = static_cast<uint32_t>(p);
+        materialize_flags();
+        bool ovf = (p != static_cast<int32_t>(p));
+        if (ovf) cpu_.eflags |= (FLAG_CF | FLAG_OF);
+        else cpu_.eflags &= ~(FLAG_CF | FLAG_OF);
+        DISPATCH_NEXT();
+    }
+    eip--; // rewind op2 so L_slow sees 0x0F
+    goto L_slow;
+}
+
+L_F3: { // Fast bulk forward REP MOVSB/MOVSD/STOSB/STOSD
+    uint8_t sub = mem[eip];
+    if (!cpu_.df() && (sub == 0xA4 || sub == 0xA5 || sub == 0xAA || sub == 0xAB)) {
+        uint32_t count = regs[1];
+        uint32_t elem = (sub & 1u) ? 4u : 1u;
+        uint64_t total = static_cast<uint64_t>(count) * elem;
+        if (sub == 0xA4 || sub == 0xA5) {
+            uint64_t s = regs[6], d = regs[7];
+            if (s + total <= mem_size && d + total <= mem_size) {
+                eip++;
+                if (total > 0) {
+                    if (d + total <= s || s + total <= d) std::memcpy(mem + d, mem + s, static_cast<size_t>(total));
+                    else for (uint64_t k = 0; k < total; ++k) mem[d + k] = mem[s + k];
+                    if (cpu_.hal && d < 0xC0000u && d + total > 0xA0000u) {
+                        uint32_t vs = static_cast<uint32_t>(std::max<uint64_t>(d, 0xA0000u));
+                        uint32_t ve = static_cast<uint32_t>(std::min<uint64_t>(d + total, 0xC0000u));
+                        cpu_.hal->OnVideoMemoryWrite(vs, ve - vs);
+                    }
+                    regs[6] += static_cast<uint32_t>(total);
+                    regs[7] += static_cast<uint32_t>(total);
+                    regs[1] = 0;
+                }
+                DISPATCH_NEXT();
+            }
+        } else {
+            uint64_t d = regs[7];
+            if (d + total <= mem_size) {
+                eip++;
+                if (total > 0) {
+                    if (elem == 1u) {
+                        std::memset(mem + d, static_cast<uint8_t>(regs[0] & 0xFFu), static_cast<size_t>(total));
+                    } else {
+                        uint32_t v = regs[0];
+                        uint8_t* p = mem + d;
+                        for (uint32_t k = 0; k < count; ++k) std::memcpy(p + k * 4u, &v, 4);
+                    }
+                    if (cpu_.hal && d < 0xC0000u && d + total > 0xA0000u) {
+                        uint32_t vs = static_cast<uint32_t>(std::max<uint64_t>(d, 0xA0000u));
+                        uint32_t ve = static_cast<uint32_t>(std::min<uint64_t>(d + total, 0xC0000u));
+                        cpu_.hal->OnVideoMemoryWrite(vs, ve - vs);
+                    }
+                    regs[7] += static_cast<uint32_t>(total);
+                    regs[1] = 0;
+                }
+                DISPATCH_NEXT();
+            }
+        }
+    }
+    goto L_slow;
+}
+
+L_FF: { // Group 5: INC/DEC/CALL/JMP/PUSH r/m32
+    uint32_t save_eip = eip;
+    uint8_t mrm = mem[eip++];
+    uint8_t kind = (mrm >> 3) & 7;
+    if (__builtin_expect(kind == 3 || kind == 5 || kind == 7, 0)) { eip = save_eip; goto L_slow; }
+    uint32_t addr = 0;
+    bool is_mem = ((mrm >> 6) != 3);
+    uint32_t v = is_mem ? rd32(addr = decode_ea32(mrm)) : regs[mrm & 7];
+    switch (kind) {
+        case 0:
+            sync_cf_only();
+            lf_a = v; lf_res = v + 1u; lf_op = LF_INC32;
+            if (is_mem) wr32(addr, lf_res); else regs[mrm & 7] = lf_res;
+            DISPATCH_NEXT();
+        case 1:
+            sync_cf_only();
+            lf_a = v; lf_res = v - 1u; lf_op = LF_DEC32;
+            if (is_mem) wr32(addr, lf_res); else regs[mrm & 7] = lf_res;
+            DISPATCH_NEXT();
+        case 2: {
+            uint32_t sp = regs[4] - 4u;
+            regs[4] = sp;
+            wr32(sp, eip);
+            eip = v;
+            CHECK_EIP_AND_NEXT();
+        }
+        case 4:
+            eip = v;
+            CHECK_EIP_AND_NEXT();
+        case 6: {
+            uint32_t sp = regs[4] - 4u;
+            regs[4] = sp;
+            wr32(sp, v);
+            DISPATCH_NEXT();
+        }
+        default:
+            break;
+    }
+    DISPATCH_NEXT();
+}
+
+L_exit:
+    cpu_.eip = eip;
+    materialize_flags();
+    return !cpu_.halted;
+
+#undef DISPATCH_NEXT
+#undef CHECK_EIP_AND_NEXT
+}
+#endif
 
 bool RecompRuntime::StepOne() {
     if (__builtin_expect(cpu_.halted || (cpu_.seg_base[1] + cpu_.eip) >= cpu_.mem_size, 0)) {
