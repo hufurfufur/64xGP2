@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(ANDROID)
-    # Guarantee full -O3 Release optimization even when Gradle assembleDebug passes -DCMAKE_BUILD_TYPE=Debug
+    # Guarantee full -O3 + ThinLTO Release optimization even under Gradle assembleDebug
     set(CMAKE_C_FLAGS_DEBUG "-O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
     set(CMAKE_CXX_FLAGS_DEBUG "-O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
     set(CMAKE_C_FLAGS_RELEASE "-O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
@@ -22,7 +22,7 @@ add_library(gp2_recomp_core STATIC
 )
 target_include_directories(gp2_recomp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(ANDROID)
-    target_compile_options(gp2_recomp_core PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG)
+    target_compile_options(gp2_recomp_core PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -flto=thin -DNDEBUG)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(gp2_recomp_core PRIVATE -O3 -fomit-frame-pointer)
 endif()
@@ -50,7 +50,8 @@ if(ANDROID)
         src/main.cpp
     )
     target_include_directories(main PRIVATE ${SDL2_DIR}/include)
-    target_compile_options(main PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG)
+    target_compile_options(main PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -flto=thin -DNDEBUG)
+    target_link_options(main PRIVATE -flto=thin)
 
     find_library(ANDROID_LIB android)
     find_library(LOG_LIB log)

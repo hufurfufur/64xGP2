@@ -32,7 +32,11 @@ class GP2SDLActivity : SDLActivity() {
     private var gearDown = false
 
     private var raceOverlay: FrameLayout? = null
+    private var drivingControlsLayer: FrameLayout? = null
+    private var pitDpadLayer: FrameLayout? = null
+    private var btnPitToggle: Button? = null
     private var currentRaceMode: Boolean? = null
+    private var pitMenuMode = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val modePollRunnable = object : Runnable {
@@ -44,10 +48,34 @@ class GP2SDLActivity : SDLActivity() {
             }
             if (currentRaceMode != inRace) {
                 currentRaceMode = inRace
+                if (!inRace) {
+                    pitMenuMode = false
+                    clearDrivingControls()
+                }
                 raceOverlay?.visibility = if (inRace) View.VISIBLE else View.GONE
+                btnPitToggle?.visibility = if (inRace) View.VISIBLE else View.GONE
+                updateRaceSubOverlay()
             }
             uiHandler.postDelayed(this, 150L)
         }
+    }
+
+    private fun clearDrivingControls() {
+        steerLeft = false
+        steerRight = false
+        throttle = false
+        brake = false
+        gearUp = false
+        gearDown = false
+        syncControls()
+    }
+
+    private fun updateRaceSubOverlay() {
+        val showDpad = (currentRaceMode == true) && pitMenuMode
+        drivingControlsLayer?.visibility = if (showDpad) View.GONE else View.VISIBLE
+        pitDpadLayer?.visibility = if (showDpad) View.VISIBLE else View.GONE
+        btnPitToggle?.text = if (pitMenuMode) "DRIVE" else "PIT / MENU"
+        btnPitToggle?.background = makeBtnBg(pitMenuMode)
     }
 
     external fun nativeSetByoaPath(path: String)
@@ -182,12 +210,34 @@ class GP2SDLActivity : SDLActivity() {
         val root = window.decorView.findViewById<ViewGroup>(android.R.id.content) ?: return
 
         // ============================================================
-        // 1) ALWAYS-AVAILABLE TOP-RIGHT ACTIONS: ESC + ENTER
-        //    (In 2D menu, D-pad is removed so 1:1 touch mouse has full screen)
+        // 1) TOP-RIGHT BAR:
+        //    - 2D Menu: ESC + ENTER (no D-pad; 1:1 touch mouse has full screen)
+        //    - 3D Race: PIT / MENU toggle + ESC + ENTER
         // ============================================================
         val topActionLayer = FrameLayout(this)
         val topActionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+
+            val pitBtn = Button(context).apply {
+                text = "PIT / MENU"
+                textSize = 12f
+                isAllCaps = false
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                setTextColor(Color.WHITE)
+                background = makeBtnBg(false)
+                visibility = View.GONE
+                setOnClickListener {
+                    pitMenuMode = !pitMenuMode
+                    if (pitMenuMode) clearDrivingControls()
+                    updateRaceSubOverlay()
+                }
+            }
+            btnPitToggle = pitBtn
+            addView(
+                pitBtn,
+                LinearLayout.LayoutParams(dp(96), dp(40)).apply { rightMargin = dp(8) }
+            )
+
             addView(
                 makeOverlayBtn("ESC") { pressed -> nativeSetKeyState(27, 0x01, pressed) },
                 LinearLayout.LayoutParams(dp(64), dp(40)).apply { rightMargin = dp(8) }
@@ -208,30 +258,29 @@ class GP2SDLActivity : SDLActivity() {
 
         // ============================================================
         // 2) 3D RACE OVERLAY (auto-shown only during 3D race):
-        //    Bottom-left: < STEER / STEER >
-        //    Bottom-right: GAS / BRAKE, GEAR - / GEAR +
+        //    2a) Driving Layer: < STEER / STEER >, GAS / BRAKE, GEAR - / GEAR +
+        //    2b) Pit/Garage D-Pad Layer (toggled via PIT / MENU button)
         // ============================================================
         val raceLayer = FrameLayout(this).apply {
             visibility = View.GONE
         }
 
-        // Bottom-left: Steering Left / Right
+        // --- 2a) DRIVING CONTROLS ---
+        val driveLayer = FrameLayout(this)
+
+        // Bottom-left: Steering Left / Right (pure ',' / '.' + analog X via syncControls, zero arrow collision)
         val steerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(makeOverlayBtn("< STEER") { pressed ->
                 steerLeft = pressed
                 syncControls()
-                nativeSetKeyState(','.code, 0x33, pressed)
-                nativeSetKeyState(0, 0x4B, pressed)
-            }, LinearLayout.LayoutParams(dp(92), dp(62)).apply { rightMargin = dp(10) })
+            }, LinearLayout.LayoutParams(dp(94), dp(64)).apply { rightMargin = dp(10) })
             addView(makeOverlayBtn("STEER >") { pressed ->
                 steerRight = pressed
                 syncControls()
-                nativeSetKeyState('.'.code, 0x34, pressed)
-                nativeSetKeyState(0, 0x4D, pressed)
-            }, LinearLayout.LayoutParams(dp(92), dp(62)))
+            }, LinearLayout.LayoutParams(dp(94), dp(64)))
         }
-        raceLayer.addView(
+        driveLayer.addView(
             steerRow,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -240,7 +289,7 @@ class GP2SDLActivity : SDLActivity() {
             ).apply { setMargins(dp(16), 0, 0, dp(16)) }
         )
 
-        // Bottom-right: Gear - / Gear + and BRAKE / GAS
+        // Bottom-right: Gear - / Gear + and BRAKE / GAS (isolated from menu/pit confirm latch)
         val pedalCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val gearRow = LinearLayout(context).apply {
@@ -248,29 +297,22 @@ class GP2SDLActivity : SDLActivity() {
                 addView(makeOverlayBtn("GEAR -") { pressed ->
                     gearDown = pressed
                     syncControls()
-                    nativeSetKeyState('z'.code, 0x2C, brake || gearDown)
-                    nativeSetKeyState(' '.code, 0x39, gearUp || gearDown)
-                }, LinearLayout.LayoutParams(dp(80), dp(44)).apply { rightMargin = dp(10) })
+                }, LinearLayout.LayoutParams(dp(82), dp(46)).apply { rightMargin = dp(10) })
                 addView(makeOverlayBtn("GEAR +") { pressed ->
                     gearUp = pressed
                     syncControls()
-                    nativeSetKeyState(' '.code, 0x39, gearUp || gearDown)
-                }, LinearLayout.LayoutParams(dp(80), dp(44)))
+                }, LinearLayout.LayoutParams(dp(82), dp(46)))
             }
             val gasBrakeRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 addView(makeOverlayBtn("BRAKE") { pressed ->
                     brake = pressed
                     syncControls()
-                    nativeSetKeyState('z'.code, 0x2C, brake || gearDown)
-                    nativeSetKeyState(0, 0x50, pressed)
-                }, LinearLayout.LayoutParams(dp(80), dp(62)).apply { rightMargin = dp(10) })
+                }, LinearLayout.LayoutParams(dp(82), dp(64)).apply { rightMargin = dp(10) })
                 addView(makeOverlayBtn("GAS") { pressed ->
                     throttle = pressed
                     syncControls()
-                    nativeSetKeyState('a'.code, 0x1E, pressed)
-                    nativeSetKeyState(0, 0x48, pressed)
-                }, LinearLayout.LayoutParams(dp(80), dp(62)))
+                }, LinearLayout.LayoutParams(dp(82), dp(64)))
             }
             addView(gearRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -278,7 +320,7 @@ class GP2SDLActivity : SDLActivity() {
             ).apply { bottomMargin = dp(8) })
             addView(gasBrakeRow)
         }
-        raceLayer.addView(
+        driveLayer.addView(
             pedalCol,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -287,13 +329,110 @@ class GP2SDLActivity : SDLActivity() {
             ).apply { setMargins(0, 0, dp(16), dp(16)) }
         )
 
-        raceOverlay = raceLayer
-        currentRaceMode = false
+        // --- 2b) PIT / GARAGE MENU D-PAD OVERLAY ---
+        val pitLayer = FrameLayout(this).apply {
+            visibility = View.GONE
+        }
+        val dpadSize = dp(52)
+        val dpadGap = dp(4)
+        val dpadCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(
+                makeOverlayBtn("▲") { pressed ->
+                    nativeSetKeyState(0, 0x48, pressed)
+                    nativeSetKeyState('a'.code, 0x1E, pressed)
+                },
+                LinearLayout.LayoutParams(dpadSize, dpadSize).apply { bottomMargin = dpadGap }
+            )
+            val midRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    makeOverlayBtn("◄") { pressed ->
+                        nativeSetKeyState(0, 0x4B, pressed)
+                        nativeSetKeyState(','.code, 0x33, pressed)
+                    },
+                    LinearLayout.LayoutParams(dpadSize, dpadSize).apply { rightMargin = dpadSize + dpadGap * 2 }
+                )
+                addView(
+                    makeOverlayBtn("►") { pressed ->
+                        nativeSetKeyState(0, 0x4D, pressed)
+                        nativeSetKeyState('.'.code, 0x34, pressed)
+                    },
+                    LinearLayout.LayoutParams(dpadSize, dpadSize)
+                )
+            }
+            addView(midRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dpadGap })
+            addView(
+                makeOverlayBtn("▼") { pressed ->
+                    nativeSetKeyState(0, 0x50, pressed)
+                    nativeSetKeyState('z'.code, 0x2C, pressed)
+                },
+                LinearLayout.LayoutParams(dpadSize, dpadSize)
+            )
+        }
+        pitLayer.addView(
+            dpadCol,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START
+            ).apply { setMargins(dp(16), 0, 0, dp(16)) }
+        )
+
+        val pitActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(
+                makeOverlayBtn("ESC") { pressed ->
+                    nativeSetKeyState(27, 0x01, pressed)
+                    if (!pressed && pitMenuMode) {
+                        pitMenuMode = false
+                        updateRaceSubOverlay()
+                    }
+                },
+                LinearLayout.LayoutParams(dp(74), dp(52)).apply { rightMargin = dp(10) }
+            )
+            addView(
+                makeOverlayBtn("ENTER") { pressed ->
+                    nativeSetKeyState(13, 0x1C, pressed)
+                    if (!pressed && pitMenuMode) {
+                        uiHandler.postDelayed({
+                            if (pitMenuMode) {
+                                pitMenuMode = false
+                                updateRaceSubOverlay()
+                            }
+                        }, 250L)
+                    }
+                },
+                LinearLayout.LayoutParams(dp(92), dp(52))
+            )
+        }
+        pitLayer.addView(
+            pitActionRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(0, 0, dp(16), dp(20)) }
+        )
 
         val fullParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         )
+        raceLayer.addView(driveLayer, fullParams)
+        raceLayer.addView(pitLayer, fullParams)
+
+        raceOverlay = raceLayer
+        drivingControlsLayer = driveLayer
+        pitDpadLayer = pitLayer
+        currentRaceMode = false
+        pitMenuMode = false
+
         root.addView(raceLayer, fullParams)
         root.addView(topActionLayer, fullParams)
     }

@@ -15,7 +15,7 @@ namespace gp2::engine {
 struct EngineConfig {
     std::string byoa_dir;
     std::string save_dir;
-    uint32_t cpu_cycles_per_frame = 8000000;
+    uint32_t cpu_cycles_per_frame = 12000000;
 };
 
 class GP2Engine {

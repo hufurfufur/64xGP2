@@ -47,7 +47,7 @@ bool GP2Engine::StepFrame(SDL_Renderer* renderer, int render_w, int render_h) {
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - start)
                               .count();
-        if (elapsed_ms >= 14) {
+        if (elapsed_ms >= 15) {
             break;
         }
     }
@@ -69,7 +69,7 @@ bool GP2Engine::StepFrame(SDL_Renderer* renderer, int render_w, int render_h) {
 
 bool GP2Engine::is_in_race_mode() const {
     if (!initialized_ || !seen_menu_mode_) return false;
-    return video_.mode_kind() == gp2::hal::VideoModeKind::VgaMode13h;
+    return hal_.IsInGp2RaceMode(runtime_.cpu());
 }
 
 void GP2Engine::OnRenderDeviceReset() {

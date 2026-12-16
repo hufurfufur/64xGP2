@@ -234,13 +234,22 @@ int main(int argc, char* argv[]) {
             } else if (ev.type == SDL_FINGERDOWN || ev.type == SDL_FINGERMOTION || ev.type == SDL_FINGERUP) {
                 int out_w = 1920, out_h = 1080;
                 SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
-                MapNormalizedToGameCoords(ev.tfinger.x, ev.tfinger.y, out_w, out_h,
-                                          engine.hal().touch_state().mouse_x,
-                                          engine.hal().touch_state().mouse_y);
+                int gx = 320, gy = 240;
+                MapNormalizedToGameCoords(ev.tfinger.x, ev.tfinger.y, out_w, out_h, gx, gy);
+                engine.hal().touch_state().mouse_x = gx;
+                engine.hal().touch_state().mouse_y = gy;
                 if (ev.type == SDL_FINGERDOWN) {
                     engine.hal().touch_state().mouse_buttons |= 1u;
+                    // In 3D garage / pit stop menus (which are keyboard-driven), tapping the
+                    // center menu box directly confirms "Leave the pits" / selected pit item.
+                    if (engine.is_in_race_mode() && gx >= 160 && gx <= 480 && gy >= 140 && gy <= 360) {
+                        engine.hal().SetKeyState(13, 0x1C, true);
+                    }
                 } else if (ev.type == SDL_FINGERUP) {
                     engine.hal().touch_state().mouse_buttons &= ~1u;
+                    if (engine.is_in_race_mode()) {
+                        engine.hal().SetKeyState(13, 0x1C, false);
+                    }
                 }
             } else if (ev.type == SDL_MOUSEMOTION) {
                 int w = 1920, h = 1080;
@@ -260,11 +269,12 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        engine.hal().touch_state().steer = g_touch_steer.load();
-        engine.hal().touch_state().throttle = g_touch_throttle.load();
-        engine.hal().touch_state().brake = g_touch_brake.load();
-        engine.hal().touch_state().gear_up = g_touch_gear_up.load();
-        engine.hal().touch_state().gear_down = g_touch_gear_down.load();
+        engine.hal().SetDrivingControls(
+            g_touch_steer.load(),
+            g_touch_throttle.load(),
+            g_touch_brake.load(),
+            g_touch_gear_up.load(),
+            g_touch_gear_down.load());
 
         int win_w = 1280, win_h = 720;
         SDL_GetRendererOutputSize(renderer, &win_w, &win_h);

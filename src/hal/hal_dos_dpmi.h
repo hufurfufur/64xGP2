@@ -49,6 +49,8 @@ public:
 
     void PushKey(uint8_t ascii, uint8_t scancode);
     void SetKeyState(uint8_t ascii, uint8_t scancode, bool pressed);
+    void SetDrivingControls(float steer, bool throttle, bool brake, bool gear_up, bool gear_down);
+    bool IsInGp2RaceMode(const gp2::recomp::X86CPUState& cpu) const;
     VirtualTouchState& touch_state() { return touch_; }
 
 private:
@@ -105,8 +107,20 @@ private:
     struct PendingKeyState {
         uint8_t scancode = 0;
         bool pressed = false;
+        bool allow_menu_latch = true;
     };
     std::deque<PendingKeyState> key_state_queue_;
+    // Resolved driving control state (cleanly isolated from menu/pit latches and camera arrows)
+    bool drv_steer_left_ = false;
+    bool drv_steer_right_ = false;
+    bool drv_throttle_ = false;
+    bool drv_brake_ = false;
+    bool drv_gear_up_ = false;
+    bool drv_gear_down_ = false;
+    bool drv_dirty_ = false;
+    // Analog Gameport 0x201 axis discharge counters
+    int joy_x_ticks_ = 0;
+    int joy_y_ticks_ = 0;
     VirtualTouchState touch_{};
     int last_mouse_x_ = 320;
     int last_mouse_y_ = 240;

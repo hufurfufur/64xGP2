@@ -32,6 +32,8 @@ public:
     uint32_t vesa_lfb_size() const { return static_cast<uint32_t>(vesa_lfb_.size()); }
 
     void SetVesaBank(uint16_t bank);
+    uint16_t vesa_bank() const { return vesa_bank_; }
+    void SyncVesaBankToGuest(uint8_t* guest_mem, uint32_t mem_size) const;
     void SetDisplayStart(uint16_t x, uint16_t y);
 
     // VGA memory & port I/O

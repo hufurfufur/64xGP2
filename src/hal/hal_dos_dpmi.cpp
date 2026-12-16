@@ -35,6 +35,15 @@ bool HALDosDpmi::Initialize(const gp2::byoa::BYOALoader& byoa, HALVideo* video, 
     gp2_prev_di_addr_ = 0;
     in_mouse_cb_ = false;
     key_state_queue_.clear();
+    drv_steer_left_ = false;
+    drv_steer_right_ = false;
+    drv_throttle_ = false;
+    drv_brake_ = false;
+    drv_gear_up_ = false;
+    drv_gear_down_ = false;
+    drv_dirty_ = false;
+    joy_x_ticks_ = 0;
+    joy_y_ticks_ = 0;
     has_pending_keys_.store(false, std::memory_order_relaxed);
     pit_ticks_ = 0;
     pit_reload_ = 65536;
@@ -97,10 +106,48 @@ void HALDosDpmi::SetKeyState(uint8_t ascii, uint8_t scancode, bool pressed) {
         uint8_t raw = pressed ? static_cast<uint8_t>(scancode & 0x7Fu)
                               : static_cast<uint8_t>((scancode & 0x7Fu) | 0x80u);
         kbd_scancode_queue_.push_back(raw);
-        key_state_queue_.push_back(PendingKeyState{static_cast<uint8_t>(scancode & 0x7Fu), pressed});
+        key_state_queue_.push_back(PendingKeyState{static_cast<uint8_t>(scancode & 0x7Fu), pressed, true});
         kbd_last_scancode_ = raw;
         has_pending_keys_.store(true, std::memory_order_release);
     }
+}
+
+void HALDosDpmi::SetDrivingControls(float steer, bool throttle, bool brake, bool gear_up, bool gear_down) {
+    touch_.steer = steer;
+    touch_.throttle = throttle;
+    touch_.brake = brake;
+    touch_.gear_up = gear_up;
+    touch_.gear_down = gear_down;
+
+    const bool sl = (steer < -0.25f);
+    const bool sr = (steer > 0.25f);
+
+    std::lock_guard<std::mutex> lk(input_mutex_);
+    if (sl != drv_steer_left_ || sr != drv_steer_right_ ||
+        throttle != drv_throttle_ || brake != drv_brake_ ||
+        gear_up != drv_gear_up_ || gear_down != drv_gear_down_) {
+        drv_steer_left_ = sl;
+        drv_steer_right_ = sr;
+        drv_throttle_ = throttle;
+        drv_brake_ = brake;
+        drv_gear_up_ = gear_up;
+        drv_gear_down_ = gear_down;
+        drv_dirty_ = true;
+        has_pending_keys_.store(true, std::memory_order_release);
+    }
+}
+
+bool HALDosDpmi::IsInGp2RaceMode(const gp2::recomp::X86CPUState& cpu) const {
+    auto it15 = real_ivect_.find(0x15);
+    if (it15 != real_ivect_.end() && it15->second.first != 0) {
+        const uint32_t kb_base = static_cast<uint32_t>(it15->second.first) << 4;
+        if (kb_base + 0x12u < cpu.mem_size) {
+            // GP2 sets [kb_base + 0x10] = 0x00 upon entering 3D race (both VGA & SVGA)
+            // and restores [kb_base + 0x10] = 0xFF upon returning to 2D menus.
+            return cpu.read8(kb_base + 0x10u) == 0x00u;
+        }
+    }
+    return video_ && (video_->mode_kind() == VideoModeKind::VgaMode13h);
 }
 
 void HALDosDpmi::SyncHeldKeysToGuest(gp2::recomp::X86CPUState& cpu) {
@@ -109,32 +156,60 @@ void HALDosDpmi::SyncHeldKeysToGuest(gp2::recomp::X86CPUState& cpu) {
     if (it15 == real_ivect_.end() || it15->second.first == 0) return;
 
     std::deque<PendingKeyState> batch;
+    bool apply_drv = false;
+    bool sl = false, sr = false, thr = false, brk = false, gu = false, gd = false;
     {
         std::lock_guard<std::mutex> lk(input_mutex_);
-        if (key_state_queue_.empty()) {
-            if (kbd_scancode_queue_.empty()) {
-                has_pending_keys_.store(false, std::memory_order_relaxed);
-            }
-            return;
+        if (!key_state_queue_.empty()) {
+            batch.swap(key_state_queue_);
         }
-        batch.swap(key_state_queue_);
+        if (drv_dirty_) {
+            apply_drv = true;
+            sl = drv_steer_left_;
+            sr = drv_steer_right_;
+            thr = drv_throttle_;
+            brk = drv_brake_;
+            gu = drv_gear_up_;
+            gd = drv_gear_down_;
+            drv_dirty_ = false;
+        }
         if (kbd_scancode_queue_.empty()) {
             has_pending_keys_.store(false, std::memory_order_relaxed);
         }
     }
 
     const uint32_t kb_base = static_cast<uint32_t>(it15->second.first) << 4;
-    for (const auto& ev : batch) {
-        const uint8_t sc = ev.scancode & 0x7Fu;
+    auto set_kb_bit = [&](uint8_t sc, bool pressed) {
         const uint32_t byte_addr = kb_base + (sc >> 3);
         const uint8_t bit = static_cast<uint8_t>(1u << (sc & 7));
         uint8_t cur = cpu.read8(byte_addr);
-        if (ev.pressed) cur |= bit;
+        if (pressed) cur |= bit;
         else cur &= static_cast<uint8_t>(~bit);
         cpu.write8(byte_addr, cur);
+    };
 
-        // Mirror GP2 OBJ#2 INT 15h latch for Space(0x39), Enter(0x1C), Esc(0x01)
-        if ((sc == 0x39 || sc == 0x1C || sc == 0x01) && cpu.read8(kb_base + 0x11u) != 0) {
+    if (apply_drv) {
+        // Pure driving controls resolved without arrow-key camera interference or pit/menu latch conflicts:
+        //   ',' (0x33) = Steer Left, '.' (0x34) = Steer Right
+        //   'A' (0x1E) = Gas (also asserted on GEAR+ when Gear-Throttle Link is on, suppressed on GEAR-)
+        //   'Z' (0x2C) = Brake (also asserted on GEAR- when Gear-Throttle Link is on, suppressed on GEAR+)
+        //   Space (0x39) = Shift pulse (bitmap ONLY, never written to menu/pit confirmation latch!)
+        //   Alt   (0x38) = Shift Down (for when Gear-Throttle Link is turned off)
+        set_kb_bit(0x33u, sl && !sr);
+        set_kb_bit(0x34u, sr && !sl);
+        set_kb_bit(0x1Eu, (thr || gu) && !gd);
+        set_kb_bit(0x2Cu, (brk || gd) && !gu);
+        set_kb_bit(0x39u, gu || gd);
+        set_kb_bit(0x38u, gd);
+    }
+
+    for (const auto& ev : batch) {
+        const uint8_t sc = ev.scancode & 0x7Fu;
+        set_kb_bit(sc, ev.pressed);
+
+        // Mirror GP2 OBJ#2 INT 15h latch for Space(0x39), Enter(0x1C), Esc(0x01) (menu/pit keys only)
+        if (ev.allow_menu_latch && (sc == 0x39 || sc == 0x1C || sc == 0x01) &&
+            cpu.read8(kb_base + 0x11u) != 0) {
             if (ev.pressed) {
                 if (cpu.read8(kb_base + 0x12u) != 0xFFu) {
                     cpu.write8(kb_base + 0x12u, 0xFFu);
@@ -356,8 +431,13 @@ void HALDosDpmi::HandleInt10(gp2::recomp::X86CPUState& cpu, uint16_t rm_es, uint
         return;
     }
     if (ax == 0x4F05) {
-        if (video_ && cpu.reg8(7) == 0) { // BH=0 -> set bank
-            video_->SetVesaBank(cpu.reg16(2));
+        if (video_) {
+            if (cpu.reg8(7) == 0) { // BH=0 -> set bank & sync bank back to 0xA0000 for guest VRAM reads
+                video_->SetVesaBank(cpu.reg16(2));
+                video_->SyncVesaBankToGuest(cpu.mem, cpu.mem_size);
+            } else if (cpu.reg8(7) == 1) { // BH=1 -> get bank
+                cpu.set_reg16(2, video_->vesa_bank());
+            }
         }
         cpu.set_reg16(0, 0x004Fu);
         return;
@@ -683,15 +763,43 @@ void HALDosDpmi::HandleInt31(gp2::recomp::X86CPUState& cpu) {
         }
         case 0x0008: // Set segment limit
             break;
-        case 0x0100: { // Allocate DOS memory block (BX=paragraphs)
-            uint32_t bytes = static_cast<uint32_t>(cpu.reg16(3)) * 16u;
-            uint32_t addr = dos_low_cursor_;
-            dos_low_cursor_ += (bytes + 15u) & ~15u;
-            uint16_t sel = next_selector_;
+        case 0x0100: { // Allocate DOS memory block (BX=paragraphs, strictly below VGA VRAM 0xA0000)
+            constexpr uint32_t kDosLowLimit = 0x0009F000u;
+            const uint32_t req_paras = cpu.reg16(3);
+            const uint32_t avail_bytes = (dos_low_cursor_ < kDosLowLimit) ? (kDosLowLimit - dos_low_cursor_) : 0u;
+            const uint32_t avail_paras = avail_bytes >> 4;
+            if (req_paras == 0 || req_paras > avail_paras) {
+                cpu.set_flag(gp2::recomp::FLAG_CF, true);
+                cpu.set_reg16(0, 0x0008u); // DOS error 8: insufficient memory
+                cpu.set_reg16(3, static_cast<uint16_t>(std::min<uint32_t>(avail_paras, 0xFFFFu)));
+                break;
+            }
+            const uint32_t bytes = req_paras * 16u;
+            const uint32_t addr = dos_low_cursor_;
+            dos_low_cursor_ += bytes;
+            const uint16_t sel = next_selector_;
             next_selector_ += 8;
             selector_bases_[sel] = addr;
             cpu.set_reg16(0, static_cast<uint16_t>(addr >> 4));
             cpu.set_reg16(2, sel);
+            break;
+        }
+        case 0x0101: // Free DOS memory block (DX=selector)
+            selector_bases_.erase(cpu.reg16(2));
+            break;
+        case 0x0102: { // Resize DOS memory block (BX=new paragraphs, DX=selector)
+            constexpr uint32_t kDosLowLimit = 0x0009F000u;
+            auto it = selector_bases_.find(cpu.reg16(2));
+            const uint32_t base = (it != selector_bases_.end()) ? it->second : dos_low_cursor_;
+            const uint32_t req_bytes = static_cast<uint32_t>(cpu.reg16(3)) * 16u;
+            if (base + req_bytes > kDosLowLimit) {
+                const uint32_t max_paras = (base < kDosLowLimit) ? ((kDosLowLimit - base) >> 4) : 0u;
+                cpu.set_flag(gp2::recomp::FLAG_CF, true);
+                cpu.set_reg16(0, 0x0008u);
+                cpu.set_reg16(3, static_cast<uint16_t>(std::min<uint32_t>(max_paras, 0xFFFFu)));
+            } else if (base + req_bytes > dos_low_cursor_) {
+                dos_low_cursor_ = base + req_bytes;
+            }
             break;
         }
         case 0x0200: { // Get real-mode interrupt vector
@@ -940,10 +1048,18 @@ uint32_t HALDosDpmi::PortIn(uint16_t port, int /*width_bytes*/) {
         return out;
     }
     if (port == 0x201) {
-        // Gameport Joystick: bits 4-7 buttons (active low), bits 0-3 axis discharge
+        // Gameport Joystick: bits 4-7 buttons (active low), bits 0-3 analog axis discharge timers
         uint8_t val = 0xF0u;
-        if (touch_.throttle) val &= ~0x10u; // Button 1
-        if (touch_.brake) val &= ~0x20u;    // Button 2
+        if (joy_x_ticks_ > 0) {
+            val |= 0x01u;
+            joy_x_ticks_--;
+        }
+        if (joy_y_ticks_ > 0) {
+            val |= 0x02u;
+            joy_y_ticks_--;
+        }
+        if (touch_.throttle || touch_.gear_up) val &= ~0x10u; // Button 1
+        if (touch_.brake || touch_.gear_down) val &= ~0x20u;  // Button 2
         if (touch_.gear_up) val &= ~0x40u;
         if (touch_.gear_down) val &= ~0x80u;
         return val;
@@ -1032,6 +1148,14 @@ void HALDosDpmi::PortOut(uint16_t port, uint32_t value, int /*width_bytes*/) {
         } else if (port == 0x0C) { // Clear byte pointer flip-flop
             dma_flipflop_ = false;
         }
+        return;
+    }
+    if (port == 0x201) {
+        // Trigger analog joystick axis discharge (matches GP2 default calibration center ~207, range 12..402)
+        float st = std::clamp(touch_.steer, -1.0f, 1.0f);
+        float y = (touch_.brake ? 1.0f : 0.0f) - (touch_.throttle ? 1.0f : 0.0f);
+        joy_x_ticks_ = static_cast<int>(207.0f + st * 195.0f);
+        joy_y_ticks_ = static_cast<int>(207.0f + y * 195.0f);
         return;
     }
     if (port == 0x87) { dma_page_[0] = static_cast<uint8_t>(value & 0xFFu); return; }

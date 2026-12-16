@@ -1260,50 +1260,95 @@ L_89: { // MOV r/m32, r32
     DISPATCH_NEXT();
 }
 
-L_8A: { // MOV r8, r/m8 (+ exact fusion for unrolled 12-byte LUT span copy: 8A 06 46 8A 80 <disp32> 88 07 47)
+L_8A: { // MOV r8, r/m8 (+ exact fusion for 15-byte LUT scanline loop & 18-byte color-remap loop)
     uint8_t mrm = mem[eip++];
-    if (__builtin_expect(mrm == 0x06 && eip + 10u < safe_eip &&
-                         mem[eip] == 0x46 && mem[eip + 1] == 0x8A && mem[eip + 2] == 0x80 &&
-                         mem[eip + 7] == 0x88 && mem[eip + 8] == 0x07 && mem[eip + 9] == 0x47, 0)) {
-        uint32_t disp;
-        std::memcpy(&disp, mem + eip + 3, 4);
-        uint32_t lut_base = (regs[0] & 0xFFFFFF00u) + disp;
-        uint32_t s = regs[6];
-        uint32_t d = regs[7];
-        if (lut_base + 256u <= mem_size && s < mem_size && d < mem_size &&
-            (d - 0xA0000u) >= 0x20000u) {
-            const uint8_t* __restrict lut = mem + lut_base;
-            uint32_t runs = 0;
-            uint32_t max_runs = (tick_rem > 5u) ? (tick_rem / 5u) : 1u;
-            uint32_t cur_eip = eip - 2u; // points to 0x8A of current 12-byte block
-            uint8_t last_al = 0;
-            while (runs < max_runs && cur_eip + 12u <= safe_eip && s < mem_size && d < mem_size &&
-                   (d - 0xA0000u) >= 0x20000u &&
-                   mem[cur_eip] == 0x8A && mem[cur_eip + 1] == 0x06 &&
-                   mem[cur_eip + 2] == 0x46 && mem[cur_eip + 3] == 0x8A && mem[cur_eip + 4] == 0x80 &&
-                   mem[cur_eip + 9] == 0x88 && mem[cur_eip + 10] == 0x07 && mem[cur_eip + 11] == 0x47) {
-                uint32_t d2;
-                std::memcpy(&d2, mem + cur_eip + 5, 4);
-                if (d2 != disp) break;
-                if (__builtin_expect(d >= lut_base && d < lut_base + 256u, 0)) break;
-                last_al = lut[mem[s++]];
-                mem[d++] = last_al;
-                cur_eip += 12u;
-                runs++;
-            }
-            if (runs > 0) {
+    if (__builtin_expect(mrm == 0x06 && eip + 16u < safe_eip && mem[eip] == 0x46, 0)) {
+        // Pattern 1 (15 bytes): mov al,[esi]; inc esi; mov al,[eax+disp32]; mov [edi],al; inc edi; dec ecx; jnz -15
+        if (mem[eip + 1] == 0x8A && mem[eip + 2] == 0x80 &&
+            mem[eip + 7] == 0x88 && mem[eip + 8] == 0x07 && mem[eip + 9] == 0x47 &&
+            mem[eip + 10] == 0x49 && mem[eip + 11] == 0x75 && mem[eip + 12] == 0xF1) {
+            uint32_t disp;
+            std::memcpy(&disp, mem + eip + 3, 4);
+            uint32_t lut_base = (regs[0] & 0xFFFFFF00u) + disp;
+            uint32_t n = regs[1];
+            uint32_t s = regs[6];
+            uint32_t d = regs[7];
+            if (n > 0 && n <= 65536u && lut_base + 256u <= mem_size &&
+                s + n <= mem_size && d + n <= mem_size &&
+                (d + n <= lut_base || lut_base + 256u <= d)) {
+                const uint8_t* __restrict lut = mem + lut_base;
+                const uint8_t* __restrict sp = mem + s;
+                uint8_t* __restrict dp = mem + d;
+                uint32_t k = 0;
+                for (; k + 4u <= n; k += 4u) {
+                    dp[k + 0] = lut[sp[k + 0]];
+                    dp[k + 1] = lut[sp[k + 1]];
+                    dp[k + 2] = lut[sp[k + 2]];
+                    dp[k + 3] = lut[sp[k + 3]];
+                }
+                for (; k < n; ++k) {
+                    dp[k] = lut[sp[k]];
+                }
+                uint8_t last_al = dp[n - 1u];
+                if (cpu_.hal && d < 0xC0000u && d + n > 0xA0000u) {
+                    uint32_t vs = std::max<uint32_t>(d, 0xA0000u);
+                    uint32_t ve = std::min<uint32_t>(d + n, 0xC0000u);
+                    cpu_.hal->OnVideoMemoryWrite(vs, ve - vs);
+                }
                 sync_cf_only();
                 regs[0] = (regs[0] & 0xFFFFFF00u) | last_al;
-                regs[6] = s;
-                regs[7] = d;
-                lf_a = d - 1u;
-                lf_res = d;
-                lf_op = LF_INC32;
-                eip = cur_eip;
-                // Account for the (5*runs - 1) additional instructions (DISPATCH_NEXT accounts for 1)
-                uint32_t extra = runs * 5u - 1u;
-                if (tick_rem > extra) tick_rem -= extra;
-                else tick_rem = 1u;
+                regs[1] = 0u;
+                regs[6] = s + n;
+                regs[7] = d + n;
+                lf_a = 1u;
+                lf_res = 0u;
+                lf_op = LF_DEC32;
+                eip += 13u; // advance past `dec ecx; jnz -15`
+                // Charge proportional guest cycle count for smooth timing
+                cpu_.cycle_count += static_cast<uint64_t>(n) * 7u - 1u;
+                CHECK_EIP_AND_NEXT();
+            }
+        }
+        // Pattern 2 (18 bytes): mov al,[esi]; inc esi; cmp al,ah; jb +6; cmp al,dh; jae +2; add al,dl; mov [edi],al; inc edi; dec ecx; jnz -18
+        if (mem[eip + 1] == 0x38 && mem[eip + 2] == 0xE0 &&
+            mem[eip + 3] == 0x72 && mem[eip + 4] == 0x06 &&
+            mem[eip + 5] == 0x38 && mem[eip + 6] == 0xF0 &&
+            mem[eip + 7] == 0x73 && mem[eip + 8] == 0x02 &&
+            mem[eip + 9] == 0x02 && mem[eip + 10] == 0xC2 &&
+            mem[eip + 11] == 0x88 && mem[eip + 12] == 0x07 && mem[eip + 13] == 0x47 &&
+            mem[eip + 14] == 0x49 && mem[eip + 15] == 0x75 && mem[eip + 16] == 0xEE) {
+            uint32_t n = regs[1];
+            uint32_t s = regs[6];
+            uint32_t d = regs[7];
+            if (n > 0 && n <= 65536u && s + n <= mem_size && d + n <= mem_size) {
+                const uint8_t lo = static_cast<uint8_t>((regs[0] >> 8) & 0xFFu); // AH
+                const uint8_t hi = static_cast<uint8_t>((regs[2] >> 8) & 0xFFu); // DH
+                const uint8_t add = static_cast<uint8_t>(regs[2] & 0xFFu);       // DL
+                const uint8_t* __restrict sp = mem + s;
+                uint8_t* __restrict dp = mem + d;
+                uint8_t last_al = 0;
+                for (uint32_t k = 0; k < n; ++k) {
+                    uint8_t v = sp[k];
+                    if (v >= lo && v < hi) v = static_cast<uint8_t>(v + add);
+                    dp[k] = v;
+                    last_al = v;
+                }
+                if (cpu_.hal && d < 0xC0000u && d + n > 0xA0000u) {
+                    uint32_t vs = std::max<uint32_t>(d, 0xA0000u);
+                    uint32_t ve = std::min<uint32_t>(d + n, 0xC0000u);
+                    cpu_.hal->OnVideoMemoryWrite(vs, ve - vs);
+                }
+                // Preserve CF from last add if triggered; safe to sync_cf_only via last element
+                materialize_flags();
+                regs[0] = (regs[0] & 0xFFFFFF00u) | last_al;
+                regs[1] = 0u;
+                regs[6] = s + n;
+                regs[7] = d + n;
+                lf_a = 1u;
+                lf_res = 0u;
+                lf_op = LF_DEC32;
+                eip += 17u;
+                cpu_.cycle_count += static_cast<uint64_t>(n) * 9u - 1u;
                 CHECK_EIP_AND_NEXT();
             }
         }

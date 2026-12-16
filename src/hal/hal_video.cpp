@@ -113,6 +113,15 @@ void HALVideo::SetVesaBank(uint16_t bank) {
     vesa_bank_ = bank;
 }
 
+void HALVideo::SyncVesaBankToGuest(uint8_t* guest_mem, uint32_t mem_size) const {
+    if (!guest_mem || mem_size < 0xB0000u) return;
+    if (mode_kind_ != VideoModeKind::Vesa640x480 && mode_kind_ != VideoModeKind::Vesa800x600) return;
+    const uint32_t lfb_off = static_cast<uint32_t>(vesa_bank_) * 65536u;
+    if (lfb_off + 65536u <= vesa_lfb_.size()) {
+        std::memcpy(&guest_mem[0xA0000u], &vesa_lfb_[lfb_off], 65536u);
+    }
+}
+
 void HALVideo::SetDisplayStart(uint16_t x, uint16_t y) {
     pan_x_ = x;
     pan_y_ = y;
