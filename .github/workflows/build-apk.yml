@@ -19,9 +19,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android NDK, CMake, and Platform 34
         run: |
           yes | sdkmanager --licenses > /dev/null
@@ -57,3 +54,4 @@ jobs:
           name: gp2recomp-arm64-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          
