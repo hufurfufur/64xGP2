@@ -36,6 +36,7 @@ class GP2SDLActivity : SDLActivity() {
     private var drivingControlsLayer: FrameLayout? = null
     private var pitDpadLayer: FrameLayout? = null
     private var btnPitToggle: Button? = null
+    private var btnPause: Button? = null
     private var currentRaceMode: Boolean? = null
     private var pitMenuMode = false
 
@@ -55,6 +56,7 @@ class GP2SDLActivity : SDLActivity() {
                 }
                 raceOverlay?.visibility = if (inRace) View.VISIBLE else View.GONE
                 btnPitToggle?.visibility = if (inRace) View.VISIBLE else View.GONE
+                btnPause?.visibility = if (inRace) View.VISIBLE else View.GONE
                 updateRaceSubOverlay()
             }
             uiHandler.postDelayed(this, 150L)
@@ -301,9 +303,19 @@ class GP2SDLActivity : SDLActivity() {
                 .apply { topMargin = dp(12) }
         )
 
-        // Top-right ESC + ENTER (kept clean in 2D Main Menu and Race)
+        // Top-right HUD:
+        //   - 2D Main Menu: ONLY ESC + ENTER (sade ana menü korunur)
+        //   - 3D Race / Practice: PAUSE (P / 0x19, >=115ms hold) + ESC + ENTER
+        val pauseBtn = makeTimedKeyBtn("PAUSE", 'p'.code, 0x19, 12f).apply {
+            visibility = View.GONE
+        }
+        btnPause = pauseBtn
         val topActionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            addView(
+                pauseBtn,
+                LinearLayout.LayoutParams(dp(68), dp(40)).apply { rightMargin = dp(8) }
+            )
             addView(
                 makeTimedKeyBtn("ESC", 27, 0x01, 13f),
                 LinearLayout.LayoutParams(dp(64), dp(40)).apply { rightMargin = dp(8) }

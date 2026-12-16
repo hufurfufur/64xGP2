@@ -175,6 +175,12 @@ private:
     uint32_t irq0_since_vga_frame_ = 0;
     uint32_t vga_frame_bytes_ = 0;
     bool in_race_cached_ = false;
+    bool prev_in_race_ = false;
+    bool left_race_for_menu_ = false;
+    bool auto_unpause_armed_ = false;
+    uint32_t auto_unpause_vga_frames_ = 0;
+    uint32_t auto_unpause_attempts_ = 0;
+    std::chrono::steady_clock::time_point auto_unpause_at_{};
     std::chrono::steady_clock::time_point last_irq0_time_{};
     std::chrono::steady_clock::time_point last_vga_frame_time_{};
     uint8_t kbd_last_scancode_ = 0;

@@ -647,6 +647,7 @@ bool RecompRuntime::Initialize(LELoadedImage& image, gp2::hal::HALInterface* hal
     cpu_.hal = hal;
 
     cpu_.eip = image.entry_linear_eip;
+    mirror_cache_.Reset();
     cpu_.esp() = image.stack_linear_esp;
     if (cpu_.esp() == 0) {
         cpu_.esp() = 0x00500000u;
@@ -737,18 +738,720 @@ bool RecompRuntime::RunSlice(uint32_t max_steps, bool call_frame_tick) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-bool RecompRuntime::RunFastFlat32(uint32_t max_steps) {
-    enum LazyOp : uint8_t {
-        LF_NONE = 0,
-        LF_ADD32,
-        LF_ADD8,
-        LF_SUB32,
-        LF_SUB8,
-        LF_INC32,
-        LF_DEC32,
-        LF_LOGIC32,
-        LF_LOGIC8,
+namespace {
+
+enum FastLazyOp : uint8_t {
+    LF_NONE = 0,
+    LF_ADD32,
+    LF_ADD8,
+    LF_SUB32,
+    LF_SUB8,
+    LF_INC32,
+    LF_DEC32,
+    LF_LOGIC32,
+    LF_LOGIC8,
+};
+
+struct FastResult {
+    uint32_t eip;
+    uint32_t lf_a;
+    uint32_t lf_b;
+    uint32_t lf_res;
+    uint8_t lf_op;
+    bool hit;
+};
+
+// Native C++ fast-paths kept out-of-line (__attribute__((noinline))) and returning FastResult
+// by value so NO local variable in RunFastFlat32 (eip, lf_a, lf_b, lf_res, lf_op) ever has its
+// address taken — keeping 100% of hot interpreter state pinned in ARM64 registers!
+
+__attribute__((noinline))
+FastResult FastBlitZTestedSpan(X86CPUState& cpu, uint32_t eip, uint32_t safe_eip, uint8_t step_op) {
+    FastResult out{eip, 0, 0, 0, LF_NONE, false};
+    uint8_t* const mem = cpu.mem;
+    const uint32_t mem_size = cpu.mem_size;
+    if (eip + 24u >= safe_eip ||
+        mem[eip + 2] != 0x24 || mem[eip + 3] != 0x02 || mem[eip + 4] != 0x5B ||
+        mem[eip + 5] != 0xF6 || mem[eip + 6] != 0x07 || mem[eip + 7] != 0xFF ||
+        mem[eip + 8] != 0x75 || mem[eip + 9] != 0x0D || mem[eip + 10] != 0x23 ||
+        mem[eip + 11] != 0xDD || mem[eip + 12] != 0x8A || mem[eip + 13] != 0x0C ||
+        mem[eip + 14] != 0x1E || mem[eip + 15] != 0x8A || mem[eip + 16] != 0x99 ||
+        mem[eip + 21] != 0x88 || mem[eip + 22] != 0x1F) {
+        return out;
+    }
+    const int32_t edi_step = (step_op == 0x47) ? 1 : -1;
+    uint32_t lut_disp;
+    std::memcpy(&lut_disp, mem + eip + 17, 4);
+    uint32_t edi = cpu.regs[7];
+    uint32_t esp = cpu.regs[4];
+    const uint32_t ebp = cpu.regs[5];
+    const uint32_t esi = cpu.regs[6];
+    uint32_t ecx = cpu.regs[1];
+    uint32_t ebx = cpu.regs[3];
+    uint32_t last_logic_res = 0;
+    bool last_logic_8 = true;
+    uint32_t px_done = 0;
+    uint32_t cur_eip = eip - 1u;
+    const uint8_t* __restrict tex_base = mem + esi;
+    const uint8_t* __restrict lut_base = mem + lut_disp;
+
+    while (cur_eip + 24u < safe_eip &&
+           mem[cur_eip] == step_op && mem[cur_eip + 1] == 0x8A && mem[cur_eip + 2] == 0x6C &&
+           mem[cur_eip + 3] == 0x24 && mem[cur_eip + 4] == 0x02 && mem[cur_eip + 5] == 0x5B &&
+           mem[cur_eip + 6] == 0xF6 && mem[cur_eip + 7] == 0x07 && mem[cur_eip + 8] == 0xFF &&
+           mem[cur_eip + 9] == 0x75 && mem[cur_eip + 10] == 0x0D && mem[cur_eip + 11] == 0x23 &&
+           mem[cur_eip + 12] == 0xDD && mem[cur_eip + 13] == 0x8A && mem[cur_eip + 14] == 0x0C &&
+           mem[cur_eip + 15] == 0x1E && mem[cur_eip + 16] == 0x8A && mem[cur_eip + 17] == 0x99 &&
+           mem[cur_eip + 22] == 0x88 && mem[cur_eip + 23] == 0x1F) {
+        uint32_t d_check;
+        std::memcpy(&d_check, mem + cur_eip + 18, 4);
+        if (d_check != lut_disp) break;
+        uint32_t next_edi = static_cast<uint32_t>(static_cast<int32_t>(edi) + edi_step);
+        if (__builtin_expect(next_edi >= mem_size || esp + 4u > mem_size ||
+                             (next_edi - 0xA0000u) < 0x20000u, 0)) break;
+        uint32_t popped;
+        std::memcpy(&popped, mem + esp, 4);
+        uint8_t dst_v = mem[next_edi];
+        if (dst_v == 0u) {
+            uint32_t idx = popped & ebp;
+            if (__builtin_expect(esi + idx >= mem_size, 0)) break;
+            uint8_t ch = static_cast<uint8_t>((popped >> 16) & 0xFFu);
+            uint8_t cl = tex_base[idx];
+            uint32_t next_ecx = (ecx & 0xFFFF0000u) | (static_cast<uint32_t>(ch) << 8) | cl;
+            if (__builtin_expect(lut_disp + next_ecx >= mem_size, 0)) break;
+            uint8_t shade = lut_base[next_ecx];
+            edi = next_edi;
+            esp += 4u;
+            ecx = next_ecx;
+            ebx = (idx & 0xFFFFFF00u) | shade;
+            mem[edi] = shade;
+            last_logic_res = idx;
+            last_logic_8 = false;
+        } else {
+            edi = next_edi;
+            esp += 4u;
+            uint8_t ch = static_cast<uint8_t>((popped >> 16) & 0xFFu);
+            ecx = (ecx & 0xFFFF00FFu) | (static_cast<uint32_t>(ch) << 8);
+            ebx = popped;
+            last_logic_res = dst_v;
+            last_logic_8 = true;
+        }
+        cur_eip += 24u;
+        px_done++;
+    }
+    if (px_done == 0u) return out;
+    cpu.regs[7] = edi;
+    cpu.regs[4] = esp;
+    cpu.regs[1] = ecx;
+    cpu.regs[3] = ebx;
+    out.lf_res = last_logic_res;
+    out.lf_op = last_logic_8 ? LF_LOGIC8 : LF_LOGIC32;
+    out.eip = cur_eip;
+    out.hit = true;
+    cpu.cycle_count += static_cast<uint64_t>(px_done) * 8u - 1u;
+    return out;
+}
+
+__attribute__((noinline))
+FastResult FastBlitOpaqueSpan(X86CPUState& cpu, uint32_t eip, uint32_t safe_eip) {
+    FastResult out{eip, 0, 0, 0, LF_NONE, false};
+    uint8_t* const mem = cpu.mem;
+    const uint32_t mem_size = cpu.mem_size;
+    if (eip + 19u >= safe_eip ||
+        mem[eip + 2] != 0x5B || mem[eip + 3] != 0x23 || mem[eip + 4] != 0xDD ||
+        mem[eip + 5] != 0x8A || mem[eip + 6] != 0x0C || mem[eip + 7] != 0x1E ||
+        (mem[eip + 8] != 0x4F && mem[eip + 8] != 0x47) ||
+        mem[eip + 9] != 0x8A || mem[eip + 10] != 0x99 ||
+        mem[eip + 15] != 0x88 || mem[eip + 16] != 0x1F) {
+        return out;
+    }
+    const uint8_t step_op = mem[eip + 8];
+    const int32_t edi_step = (step_op == 0x47) ? 1 : -1;
+    uint32_t lut_disp;
+    std::memcpy(&lut_disp, mem + eip + 11, 4);
+    uint32_t edi = cpu.regs[7];
+    uint32_t esp = cpu.regs[4];
+    const uint32_t ebp = cpu.regs[5];
+    const uint32_t esi = cpu.regs[6];
+    uint32_t ecx = cpu.regs[1];
+    uint32_t ebx = cpu.regs[3];
+    uint32_t last_edi_before = edi;
+    uint32_t px_done = 0;
+    uint32_t cur_eip = eip - 2u;
+    const uint8_t* __restrict tex_base = mem + esi;
+    const uint8_t* __restrict lut_base = mem + lut_disp;
+
+    while (cur_eip + 19u < safe_eip &&
+           mem[cur_eip] == 0x8A && mem[cur_eip + 1] == 0x6C && mem[cur_eip + 2] == 0x24 && mem[cur_eip + 3] == 0x02 &&
+           mem[cur_eip + 4] == 0x5B && mem[cur_eip + 5] == 0x23 && mem[cur_eip + 6] == 0xDD &&
+           mem[cur_eip + 7] == 0x8A && mem[cur_eip + 8] == 0x0C && mem[cur_eip + 9] == 0x1E &&
+           mem[cur_eip + 10] == step_op && mem[cur_eip + 11] == 0x8A && mem[cur_eip + 12] == 0x99 &&
+           mem[cur_eip + 17] == 0x88 && mem[cur_eip + 18] == 0x1F) {
+        uint32_t d_check;
+        std::memcpy(&d_check, mem + cur_eip + 13, 4);
+        if (d_check != lut_disp) break;
+        uint32_t next_edi = static_cast<uint32_t>(static_cast<int32_t>(edi) + edi_step);
+        if (__builtin_expect(next_edi >= mem_size || esp + 4u > mem_size ||
+                             (next_edi - 0xA0000u) < 0x20000u, 0)) break;
+        uint32_t popped;
+        std::memcpy(&popped, mem + esp, 4);
+        uint32_t idx = popped & ebp;
+        if (__builtin_expect(esi + idx >= mem_size, 0)) break;
+        uint8_t ch = static_cast<uint8_t>((popped >> 16) & 0xFFu);
+        uint8_t cl = tex_base[idx];
+        uint32_t next_ecx = (ecx & 0xFFFF0000u) | (static_cast<uint32_t>(ch) << 8) | cl;
+        if (__builtin_expect(lut_disp + next_ecx >= mem_size, 0)) break;
+        uint8_t shade = lut_base[next_ecx];
+        esp += 4u;
+        last_edi_before = edi;
+        edi = next_edi;
+        ecx = next_ecx;
+        ebx = (idx & 0xFFFFFF00u) | shade;
+        mem[edi] = shade;
+        cur_eip += 19u;
+        px_done++;
+    }
+    if (px_done == 0u) return out;
+    cpu.regs[7] = edi;
+    cpu.regs[4] = esp;
+    cpu.regs[1] = ecx;
+    cpu.regs[3] = ebx;
+    cpu.eflags &= ~FLAG_CF;
+    out.lf_a = last_edi_before;
+    out.lf_res = edi;
+    out.lf_op = (step_op == 0x47) ? LF_INC32 : LF_DEC32;
+    out.eip = cur_eip;
+    out.hit = true;
+    cpu.cycle_count += static_cast<uint64_t>(px_done) * 7u - 1u;
+    return out;
+}
+
+__attribute__((noinline))
+FastResult FastScanlineZeroCheck(X86CPUState& cpu, uint32_t eip, uint32_t safe_eip) {
+    FastResult out{eip, 0, 0, 0, LF_NONE, false};
+    uint8_t* const mem = cpu.mem;
+    const uint32_t mem_size = cpu.mem_size;
+    if (eip + 35u >= safe_eip ||
+        mem[eip + 1] != 0xFF || mem[eip + 2] != 0x00 || mem[eip + 3] != 0x00 || mem[eip + 4] != 0x00 ||
+        mem[eip + 6] != 0x23 || mem[eip + 7] != 0xA9 || mem[eip + 9] != 0xFF ||
+        mem[eip + 12] != 0x74 || mem[eip + 13] != 0x1C || mem[eip + 14] != 0xA9 || mem[eip + 17] != 0xFF ||
+        mem[eip + 19] != 0x74 || mem[eip + 20] != 0x15 || mem[eip + 21] != 0xA9 || mem[eip + 25] != 0xFF ||
+        mem[eip + 26] != 0x74 || mem[eip + 27] != 0x0E || mem[eip + 28] != 0x83 || mem[eip + 29] != 0xC7 ||
+        mem[eip + 30] != 0x04 || mem[eip + 31] != 0xE2 || mem[eip + 32] != 0xDD) {
+        return out;
+    }
+    uint32_t cnt = cpu.regs[1];
+    uint32_t edi = cpu.regs[7];
+    if (cnt == 0u || cnt > 65536u || edi + cnt * 4u > mem_size) return out;
+    const uint8_t* p = mem + edi;
+    const void* z = std::memchr(p, 0, static_cast<size_t>(cnt) * 4u);
+    if (!z) {
+        uint32_t last_w;
+        std::memcpy(&last_w, p + (cnt - 1u) * 4u, 4);
+        cpu.regs[0] = last_w;
+        cpu.regs[7] = edi + cnt * 4u;
+        cpu.regs[1] = 0u;
+        out.lf_a = edi + (cnt - 1u) * 4u;
+        out.lf_b = 4u;
+        out.lf_res = cpu.regs[7];
+        out.lf_op = LF_ADD32;
+        out.eip = eip + 33u;
+        cpu.cycle_count += static_cast<uint64_t>(cnt) * 11u - 1u;
+    } else {
+        uint32_t byte_off = static_cast<uint32_t>(static_cast<const uint8_t*>(z) - p);
+        uint32_t dword_idx = byte_off >> 2;
+        uint32_t hit_w;
+        std::memcpy(&hit_w, p + dword_idx * 4u, 4);
+        cpu.regs[0] = hit_w;
+        cpu.regs[7] = edi + dword_idx * 4u;
+        cpu.regs[1] = cnt - dword_idx;
+        out.lf_res = 0u;
+        out.lf_op = LF_LOGIC32;
+        out.eip = eip + 42u;
+        cpu.cycle_count += static_cast<uint64_t>(dword_idx) * 11u + 3u;
+    }
+    out.hit = true;
+    return out;
+}
+
+__attribute__((noinline))
+FastResult FastMipmapUVSpan(X86CPUState& cpu, uint32_t eip, uint32_t safe_eip) {
+    FastResult out{eip, 0, 0, 0, LF_NONE, false};
+    uint8_t* const mem = cpu.mem;
+    const uint32_t mem_size = cpu.mem_size;
+    if (eip + 128u >= safe_eip ||
+        (mem[eip + 1] != 0xE9 && mem[eip + 1] != 0xF7) ||
+        mem[eip + 3] != 0x89 || mem[eip + 6] != 0xFF || mem[eip + 7] != 0xFF) {
+        return out;
+    }
+    const bool is_var_c = (mem[eip + 1] == 0xF7);
+    const bool sig_ab = !is_var_c &&
+        mem[eip + 4] == 0xDA && mem[eip + 5] == 0xFE &&
+        mem[eip + 8] == 0x03 && mem[eip + 9] == 0xF7 && mem[eip + 10] == 0x78 && mem[eip + 11] == 0x64 &&
+        mem[eip + 12] == 0x02 && mem[eip + 13] == 0x1D &&
+        mem[eip + 18] == 0x2B && mem[eip + 19] == 0xFA && mem[eip + 20] == 0x2B && mem[eip + 21] == 0xF0 &&
+        mem[eip + 22] == 0x78 && mem[eip + 23] == 0x58 &&
+        mem[eip + 112] == 0x53;
+    const bool is_var_a = sig_ab && mem[eip + 113] == 0xFF && mem[eip + 114] == 0x0D &&
+                          mem[eip + 119] == 0x75 && mem[eip + 120] == 0x85;
+    const bool is_var_b = sig_ab && mem[eip + 113] == 0x81 && mem[eip + 114] == 0xEB &&
+                          mem[eip + 115] == 0x00 && mem[eip + 116] == 0x00 && mem[eip + 117] == 0x00 &&
+                          mem[eip + 118] == 0x01 && mem[eip + 119] == 0x73 && mem[eip + 120] == 0x85;
+    const bool sig_c = is_var_c &&
+        mem[eip + 4] == 0xD6 && mem[eip + 5] == 0xFE &&
+        mem[eip + 8] == 0x03 && mem[eip + 9] == 0xE9 && mem[eip + 10] == 0x78 && mem[eip + 11] == 0x64 &&
+        mem[eip + 12] == 0x02 && mem[eip + 13] == 0x3D &&
+        mem[eip + 18] == 0x2B && mem[eip + 19] == 0xCA && mem[eip + 20] == 0x2B && mem[eip + 21] == 0xE8 &&
+        mem[eip + 22] == 0x78 && mem[eip + 23] == 0x58 &&
+        mem[eip + 112] == 0x53 && mem[eip + 113] == 0x81 && mem[eip + 114] == 0xEB &&
+        mem[eip + 115] == 0x00 && mem[eip + 116] == 0x00 && mem[eip + 117] == 0x00 &&
+        mem[eip + 118] == 0x01 && mem[eip + 119] == 0x73 && mem[eip + 120] == 0x85;
+    if (!is_var_a && !is_var_b && !sig_c) return out;
+
+    uint32_t dir_addr, mip_addr, cnt_addr = 0;
+    std::memcpy(&dir_addr, mem + eip + 14, 4);
+    std::memcpy(&mip_addr, mem + eip + 32, 4);
+    if (is_var_a) std::memcpy(&cnt_addr, mem + eip + 115, 4);
+    if (dir_addr >= mem_size || mip_addr + 4u > mem_size || (is_var_a && cnt_addr + 4u > mem_size)) {
+        return out;
+    }
+
+    uint32_t eax = cpu.regs[0], ecx = cpu.regs[1], edx = cpu.regs[2], ebx = cpu.regs[3];
+    uint32_t esp = cpu.regs[4], ebp = cpu.regs[5], esi = cpu.regs[6], edi = cpu.regs[7];
+    uint8_t dir_v = mem[dir_addr];
+    uint32_t mip_v, cnt_v = 0;
+    std::memcpy(&mip_v, mem + mip_addr, 4);
+    if (is_var_a) {
+        std::memcpy(&cnt_v, mem + cnt_addr, 4);
+        if (cnt_v == 0u || cnt_v > 65536u) return out;
+    }
+
+    uint32_t iters = 0;
+    bool took_jns = false;
+
+    if (!sig_c) {
+        while (true) {
+            uint32_t new_eax = eax + edx;
+            uint32_t new_ebp = ebp + ecx;
+            if (static_cast<int32_t>(new_ebp) >= 0) {
+                out.lf_a = ebp; out.lf_b = ecx; out.lf_res = new_ebp; out.lf_op = LF_ADD32;
+                eax = new_eax; ebp = new_ebp;
+                took_jns = true;
+                break;
+            }
+            eax = new_eax; ebp = new_ebp;
+            esi += edi;
+            if (static_cast<int32_t>(esi) >= 0) {
+                uint8_t bl = static_cast<uint8_t>((ebx + dir_v) & 0xFFu);
+                ebx = (ebx & 0xFFFFFF00u) | bl;
+                edi -= edx;
+                esi -= eax;
+                if (static_cast<int32_t>(esi) >= 0) {
+                    ebx = (ebx & 0xFF00FFFFu) | mip_v;
+                    bl = static_cast<uint8_t>((ebx + dir_v) & 0xFFu);
+                    ebx = (ebx & 0xFFFFFF00u) | bl;
+                    edi -= edx;
+                    esi -= eax;
+                    if (static_cast<int32_t>(esi) >= 0) {
+                        bl = static_cast<uint8_t>((ebx + dir_v) & 0xFFu);
+                        ebx = (ebx & 0xFFFFFF00u) | bl;
+                        edi -= edx;
+                        esi -= eax;
+                        if (static_cast<int32_t>(esi) >= 0) {
+                            bl = static_cast<uint8_t>((ebx + dir_v) & 0xFFu);
+                            ebx = (ebx & 0xFFFFFF00u) | bl;
+                            edi -= edx;
+                            esi -= eax;
+                        }
+                        edi = static_cast<uint32_t>(static_cast<int32_t>(edi) >> 1);
+                        esi = static_cast<uint32_t>(static_cast<int32_t>(esi) >> 1);
+                        dir_v = static_cast<uint8_t>(dir_v << 1);
+                        mip_v += 0x00010000u;
+                        if (mip_v > 0x00030000u) mip_v = 0x00030000u;
+                    }
+                }
+            }
+            esp -= 4u;
+            if (__builtin_expect(esp < mem_size && (esp - 0xA0000u) >= 0x20000u, 1)) {
+                std::memcpy(mem + esp, &ebx, 4);
+            } else {
+                cpu.write32(esp, ebx);
+            }
+            iters++;
+            if (is_var_a) {
+                --cnt_v;
+                if (cnt_v == 0u) {
+                    out.lf_a = 1u; out.lf_res = 0u; out.lf_op = LF_DEC32;
+                    break;
+                }
+            } else {
+                uint32_t prev_b = ebx;
+                ebx = prev_b - 0x01000000u;
+                if (prev_b < 0x01000000u) {
+                    out.lf_a = prev_b; out.lf_b = 0x01000000u; out.lf_res = ebx; out.lf_op = LF_SUB32;
+                    break;
+                }
+            }
+        }
+    } else {
+        while (true) {
+            uint32_t new_eax = eax + edx;
+            uint32_t new_esi = esi + edi;
+            if (static_cast<int32_t>(new_esi) >= 0) {
+                out.lf_a = esi; out.lf_b = edi; out.lf_res = new_esi; out.lf_op = LF_ADD32;
+                eax = new_eax; esi = new_esi;
+                took_jns = true;
+                break;
+            }
+            eax = new_eax; esi = new_esi;
+            ebp += ecx;
+            if (static_cast<int32_t>(ebp) >= 0) {
+                uint8_t bh = static_cast<uint8_t>(((ebx >> 8) + dir_v) & 0xFFu);
+                ebx = (ebx & 0xFFFF00FFu) | (static_cast<uint32_t>(bh) << 8);
+                ecx -= edx;
+                ebp -= eax;
+                if (static_cast<int32_t>(ebp) >= 0) {
+                    ebx = (ebx & 0xFF00FFFFu) | mip_v;
+                    bh = static_cast<uint8_t>(((ebx >> 8) + dir_v) & 0xFFu);
+                    ebx = (ebx & 0xFFFF00FFu) | (static_cast<uint32_t>(bh) << 8);
+                    ecx -= edx;
+                    ebp -= eax;
+                    if (static_cast<int32_t>(ebp) >= 0) {
+                        bh = static_cast<uint8_t>(((ebx >> 8) + dir_v) & 0xFFu);
+                        ebx = (ebx & 0xFFFF00FFu) | (static_cast<uint32_t>(bh) << 8);
+                        ecx -= edx;
+                        ebp -= eax;
+                        if (static_cast<int32_t>(ebp) >= 0) {
+                            bh = static_cast<uint8_t>(((ebx >> 8) + dir_v) & 0xFFu);
+                            ebx = (ebx & 0xFFFF00FFu) | (static_cast<uint32_t>(bh) << 8);
+                            ecx -= edx;
+                            ebp -= eax;
+                        }
+                        ecx = static_cast<uint32_t>(static_cast<int32_t>(ecx) >> 1);
+                        ebp = static_cast<uint32_t>(static_cast<int32_t>(ebp) >> 1);
+                        dir_v = static_cast<uint8_t>(dir_v << 1);
+                        mip_v += 0x00010000u;
+                        if (mip_v > 0x00030000u) mip_v = 0x00030000u;
+                    }
+                }
+            }
+            esp -= 4u;
+            if (__builtin_expect(esp < mem_size && (esp - 0xA0000u) >= 0x20000u, 1)) {
+                std::memcpy(mem + esp, &ebx, 4);
+            } else {
+                cpu.write32(esp, ebx);
+            }
+            iters++;
+            uint32_t prev_b = ebx;
+            ebx = prev_b - 0x01000000u;
+            if (prev_b < 0x01000000u) {
+                out.lf_a = prev_b; out.lf_b = 0x01000000u; out.lf_res = ebx; out.lf_op = LF_SUB32;
+                break;
+            }
+        }
+    }
+
+    cpu.regs[0] = eax; cpu.regs[1] = ecx; cpu.regs[2] = edx; cpu.regs[3] = ebx;
+    cpu.regs[4] = esp; cpu.regs[5] = ebp; cpu.regs[6] = esi; cpu.regs[7] = edi;
+    mem[dir_addr] = dir_v;
+    std::memcpy(mem + mip_addr, &mip_v, 4);
+    if (is_var_a) std::memcpy(mem + cnt_addr, &cnt_v, 4);
+    if (iters > 0u) cpu.cycle_count += static_cast<uint64_t>(iters) * 10u;
+    if (took_jns) {
+        int32_t rel;
+        std::memcpy(&rel, mem + eip + 4, 4);
+        out.eip = static_cast<uint32_t>(static_cast<int64_t>(eip + 8u) + rel);
+    } else {
+        out.eip = eip + 121u;
+    }
+    out.hit = true;
+    return out;
+}
+
+inline bool ReadMirrorRect(const X86CPUState& cpu, int m,
+                           uint32_t& backbuf, uint32_t& w, uint32_t& h,
+                           uint32_t& stride, uint32_t& off) {
+    const uint8_t* mem = cpu.mem;
+    const uint32_t mem_size = cpu.mem_size;
+    if (mem_size <= 0x3670E0u) return false;
+    std::memcpy(&backbuf, mem + 0x2BA090u, 4);
+    if (backbuf < 0x10000u || backbuf >= mem_size) return false;
+    bool svga = (mem[0x3670DCu] == 0xFFu);
+    uint32_t tbl = svga ? 0x2BA0BCu : 0x2BA0A8u;
+    uint32_t desc = 0;
+    std::memcpy(&desc, mem + tbl + static_cast<uint32_t>(m + 1) * 4u, 4);
+    if (desc < 0x10000u || desc + 0x90u > mem_size) return false;
+    std::memcpy(&w, mem + desc + 0x00u, 4);
+    std::memcpy(&h, mem + desc + 0x04u, 4);
+    std::memcpy(&stride, mem + desc + 0x20u, 4);
+    std::memcpy(&off, mem + desc + 0x84u, 4);
+    if (w == 0u || h == 0u || w > stride || w * h > 128u * 80u) return false;
+    uint64_t end_addr = static_cast<uint64_t>(backbuf) + off + static_cast<uint64_t>(h - 1u) * stride + w;
+    return end_addr <= mem_size;
+}
+
+template <typename MirrorCacheT>
+__attribute__((noinline))
+void SaveMirrorRect(const X86CPUState& cpu, int m, MirrorCacheT& mc) {
+    uint32_t backbuf, w, h, stride, off;
+    if (!ReadMirrorRect(cpu, m, backbuf, w, h, stride, off)) {
+        mc.valid[m] = false;
+        return;
+    }
+    const uint8_t* src = cpu.mem + backbuf + off;
+    uint8_t* dst = mc.pixels[m];
+    for (uint32_t y = 0; y < h; ++y) {
+        std::memcpy(dst + y * w, src + y * stride, w);
+    }
+    mc.w[m] = w;
+    mc.h[m] = h;
+    mc.stride[m] = stride;
+    mc.off[m] = off;
+    mc.valid[m] = true;
+}
+
+template <typename MirrorCacheT>
+__attribute__((noinline))
+bool RestoreMirrorRect(X86CPUState& cpu, int m, const MirrorCacheT& mc) {
+    if (!mc.valid[m]) return false;
+    uint32_t backbuf, w, h, stride, off;
+    if (!ReadMirrorRect(cpu, m, backbuf, w, h, stride, off)) return false;
+    if (w != mc.w[m] || h != mc.h[m] || stride != mc.stride[m] || off != mc.off[m]) return false;
+    uint8_t* dst = cpu.mem + backbuf + off;
+    const uint8_t* src = mc.pixels[m];
+    for (uint32_t y = 0; y < h; ++y) {
+        std::memcpy(dst + y * stride, src + y * w, w);
+    }
+    return true;
+}
+
+template <typename MirrorCacheT>
+__attribute__((noinline))
+uint32_t FastMirrorCadence(X86CPUState& cpu, uint32_t eip, uint32_t safe_eip, MirrorCacheT& mc) {
+    const uint8_t* mem = cpu.mem;
+    if (eip + 44u >= safe_eip) return 0u;
+    uint32_t imm_check;
+    std::memcpy(&imm_check, mem + eip + 4, 4);
+    if ((imm_check != 1u && imm_check != 2u) ||
+        mem[eip + 14] != static_cast<uint8_t>(imm_check) || mem[eip + 15] != 0x00 ||
+        mem[eip + 16] != 0x00 || mem[eip + 17] != 0x00 ||
+        mem[eip + 18] != 0xE8 || mem[eip + 23] != 0xA1) {
+        return 0u;
+    }
+    if (imm_check == 1u && mem[eip + 28] == 0xE8 && mem[eip + 33] == 0xE8) {
+        uint32_t frame = mc.frame_ctr++;
+        mc.capture_pending = 0;
+        // Render both mirrors on frames 0-1 to warm caches, then alternate:
+        // Left updates on even frames, Right updates on odd frames (cached pixels restored on skipped frames).
+        if (frame >= 2u && (frame & 1u) != 0u && RestoreMirrorRect(cpu, 0, mc)) {
+            return eip + 38u; // skip Left mirror 3D render -> proceed to Right mirror
+        }
+        mc.capture_pending = 1;
+        return 0u;
+    }
+    if (imm_check == 2u && mem[eip + 28] == 0x40 && mem[eip + 29] == 0xE8 && mem[eip + 34] == 0xE8) {
+        if (mc.capture_pending == 1) {
+            SaveMirrorRect(cpu, 0, mc);
+            mc.capture_pending = 0;
+        }
+        uint32_t frame = mc.frame_ctr; // already incremented at Left mirror entry
+        if (frame > 2u && ((frame - 1u) & 1u) == 0u && RestoreMirrorRect(cpu, 1, mc)) {
+            return eip + 39u; // skip Right mirror 3D render -> proceed to restore
+        }
+        mc.capture_pending = 2;
+        return 0u;
+    }
+    return 0u;
+}
+
+__attribute__((noinline))
+FastResult FastMatrix3x3(X86CPUState& cpu, uint32_t target, uint32_t ret_eip, uint32_t safe_eip) {
+    FastResult out{ret_eip, 0, 0, 0, LF_NONE, false};
+    uint8_t* const mem = cpu.mem;
+    const uint32_t mem_size = cpu.mem_size;
+    // Detect GP2 3x3 fixed-point vertex transform @ 0x00200A16 (160 bytes ending in RET 0xC3):
+    //   mov eax,[vx]; imul dword [m00]; shrd eax,edx,14; mov ebp,eax; mov eax,ecx; imul [m01]; shrd 14; add ebp,eax;
+    //   mov eax,[vz]; imul [m02]; shrd 14; add eax,ebp; mov [out_x],eax; (x3 rows) ret
+    if (target + 160u >= safe_eip ||
+        mem[target + 5] != 0xF7 || mem[target + 6] != 0x2D ||
+        mem[target + 13] != 0xD0 || mem[target + 14] != 0x0E ||
+        mem[target + 15] != 0x8B || mem[target + 16] != 0xE8 ||
+        mem[target + 17] != 0x8B || mem[target + 18] != 0xC1 ||
+        mem[target + 19] != 0xF7 || mem[target + 20] != 0x2D ||
+        mem[target + 25] != 0x0F || mem[target + 26] != 0xAC || mem[target + 27] != 0xD0 || mem[target + 28] != 0x0E ||
+        mem[target + 29] != 0x03 || mem[target + 30] != 0xE8 ||
+        mem[target + 31] != 0xA1 || mem[target + 36] != 0xF7 || mem[target + 37] != 0x2D ||
+        mem[target + 42] != 0x0F || mem[target + 43] != 0xAC || mem[target + 44] != 0xD0 || mem[target + 45] != 0x0E ||
+        mem[target + 46] != 0x03 || mem[target + 47] != 0xC5 || mem[target + 48] != 0xA3 ||
+        mem[target + 159] != 0xC3) {
+        return out;
+    }
+    uint32_t vx_a, vz_a, m_a[9], out_a[3];
+    std::memcpy(&vx_a, mem + target + 1, 4);
+    std::memcpy(&vz_a, mem + target + 32, 4);
+    static constexpr uint32_t kRowOff[3] = {0u, 53u, 106u};
+    for (int r = 0; r < 3; ++r) {
+        uint32_t ro = target + kRowOff[r];
+        if (mem[ro] != 0xA1 || mem[ro + 48] != 0xA3) return out;
+        std::memcpy(&m_a[r * 3 + 0], mem + ro + 7, 4);
+        std::memcpy(&m_a[r * 3 + 1], mem + ro + 21, 4);
+        std::memcpy(&m_a[r * 3 + 2], mem + ro + 38, 4);
+        std::memcpy(&out_a[r], mem + ro + 49, 4);
+        if (m_a[r * 3 + 0] + 4u > mem_size || m_a[r * 3 + 1] + 4u > mem_size ||
+            m_a[r * 3 + 2] + 4u > mem_size || out_a[r] + 4u > mem_size) {
+            return out;
+        }
+    }
+    if (vx_a + 4u > mem_size || vz_a + 4u > mem_size) return out;
+
+    auto rd_s32 = [&](uint32_t a) -> int64_t {
+        int32_t v;
+        std::memcpy(&v, mem + a, 4);
+        return static_cast<int64_t>(v);
     };
+    const int64_t vx = rd_s32(vx_a);
+    const int64_t vy = static_cast<int64_t>(static_cast<int32_t>(cpu.regs[1]));
+    const int64_t vz = rd_s32(vz_a);
+
+    uint32_t last_ebp = 0, last_t2 = 0, last_eax = 0, last_edx = 0;
+    for (int r = 0; r < 3; ++r) {
+        int64_t p0 = vx * rd_s32(m_a[r * 3 + 0]);
+        int64_t p1 = vy * rd_s32(m_a[r * 3 + 1]);
+        int64_t p2 = vz * rd_s32(m_a[r * 3 + 2]);
+        uint32_t t0 = static_cast<uint32_t>(static_cast<uint64_t>(p0) >> 14);
+        uint32_t t1 = static_cast<uint32_t>(static_cast<uint64_t>(p1) >> 14);
+        uint32_t t2 = static_cast<uint32_t>(static_cast<uint64_t>(p2) >> 14);
+        uint32_t bp = t0 + t1;
+        uint32_t res = t2 + bp;
+        std::memcpy(mem + out_a[r], &res, 4);
+        last_ebp = bp;
+        last_t2 = t2;
+        last_eax = res;
+        last_edx = static_cast<uint32_t>(static_cast<uint64_t>(p2) >> 32);
+    }
+
+    cpu.regs[0] = last_eax;
+    cpu.regs[2] = last_edx;
+    cpu.regs[5] = last_ebp;
+    out.lf_a = last_t2;
+    out.lf_b = last_ebp;
+    out.lf_res = last_eax;
+    out.lf_op = LF_ADD32;
+    out.eip = ret_eip;
+    out.hit = true;
+    cpu.cycle_count += 36u;
+    return out;
+}
+
+__attribute__((noinline))
+bool FastHmiStereoMix8(X86CPUState& cpu) {
+    uint8_t* const mem = cpu.mem;
+    const uint32_t mem_size = cpu.mem_size;
+    const uint32_t lin = cpu.seg_base[1] + cpu.eip;
+    // Detect HMI/SOS runtime-assembled 115-byte stereo 8-bit PCM mixer inner loop (~8% of 26-car CPU!)
+    if (lin + 115u > mem_size ||
+        mem[lin + 0] != 0x8A || mem[lin + 1] != 0x04 || mem[lin + 2] != 0x0E ||
+        mem[lin + 3] != 0x64 || mem[lin + 4] != 0x66 || mem[lin + 5] != 0x03 || mem[lin + 6] != 0x2D ||
+        mem[lin + 11] != 0x64 || mem[lin + 12] != 0x13 || mem[lin + 13] != 0x0D ||
+        mem[lin + 18] != 0x34 || mem[lin + 19] != 0x80 ||
+        mem[lin + 20] != 0x64 || mem[lin + 21] != 0xF6 || mem[lin + 22] != 0x2D ||
+        mem[lin + 27] != 0xC1 || mem[lin + 28] != 0xE8 || mem[lin + 29] != 0x07 ||
+        mem[lin + 30] != 0x26 || mem[lin + 31] != 0x8A || mem[lin + 32] != 0x27 ||
+        mem[lin + 58] != 0x8A || mem[lin + 59] != 0x04 || mem[lin + 60] != 0x0E ||
+        mem[lin + 63] != 0x64 || mem[lin + 64] != 0xF6 || mem[lin + 65] != 0x2D ||
+        mem[lin + 101] != 0x64 || mem[lin + 102] != 0x83 || mem[lin + 103] != 0x2D ||
+        mem[lin + 108] != 0x01 || mem[lin + 109] != 0x0F || mem[lin + 110] != 0x85 ||
+        mem[lin + 111] != 0x8D || mem[lin + 112] != 0xFF || mem[lin + 113] != 0xFF || mem[lin + 114] != 0xFF) {
+        return false;
+    }
+    uint32_t off_frac, off_int, off_volL, off_volR, off_cnt;
+    std::memcpy(&off_frac, mem + lin + 7, 4);
+    std::memcpy(&off_int,  mem + lin + 14, 4);
+    std::memcpy(&off_volL, mem + lin + 23, 4);
+    std::memcpy(&off_volR, mem + lin + 66, 4);
+    std::memcpy(&off_cnt,  mem + lin + 104, 4);
+
+    const uint32_t es_base = cpu.seg_base[0];
+    const uint32_t ds_base = cpu.seg_base[3];
+    const uint32_t fs_base = cpu.seg_base[4];
+    if (fs_base + off_frac + 2u > mem_size || fs_base + off_int + 4u > mem_size ||
+        fs_base + off_volL >= mem_size || fs_base + off_volR >= mem_size ||
+        fs_base + off_cnt + 4u > mem_size) {
+        return false;
+    }
+
+    uint32_t cnt = 0;
+    std::memcpy(&cnt, mem + fs_base + off_cnt, 4);
+    if (cnt == 0u || cnt > 65536u) return false;
+
+    uint16_t frac_step = 0;
+    uint32_t int_step = 0;
+    std::memcpy(&frac_step, mem + fs_base + off_frac, 2);
+    std::memcpy(&int_step,  mem + fs_base + off_int, 4);
+    const int8_t vol_l = static_cast<int8_t>(mem[fs_base + off_volL]);
+    const int8_t vol_r = static_cast<int8_t>(mem[fs_base + off_volR]);
+
+    uint32_t eax = cpu.regs[0];
+    uint32_t ecx = cpu.regs[1];
+    uint32_t ebp = cpu.regs[5];
+    const uint32_t esi = cpu.regs[6];
+    uint32_t edi = cpu.regs[7];
+
+    // Bounds check destination DMA buffer (2 bytes per stereo sample)
+    if (es_base + edi + cnt * 2u > mem_size) return false;
+    // Quick source bounds check for monotonic forward steps
+    uint64_t max_ecx = static_cast<uint64_t>(ecx) + static_cast<uint64_t>(cnt) * (static_cast<uint64_t>(int_step) + 1u);
+    if (ds_base + esi + max_ecx >= mem_size) return false;
+
+    const uint8_t* __restrict src = mem + ds_base + esi;
+    uint8_t* __restrict dst = mem + es_base + edi;
+
+    auto mix_ch = [&](uint8_t raw_s, int8_t vol, uint8_t& out_b) {
+        int8_t s = static_cast<int8_t>(raw_s ^ 0x80u);
+        int16_t prod = static_cast<int16_t>(s) * static_cast<int16_t>(vol);
+        eax = (eax & 0xFFFF0000u) | static_cast<uint16_t>(prod);
+        eax >>= 7;
+        uint8_t al = static_cast<uint8_t>(eax & 0xFFu);
+        uint8_t ah = static_cast<uint8_t>(out_b ^ 0x80u);
+        uint8_t sum = static_cast<uint8_t>(al + ah);
+        bool ovf = (((al ^ sum) & (ah ^ sum)) & 0x80u) != 0u;
+        if (ovf) {
+            al = (static_cast<int8_t>(sum) < 0) ? 0x7Fu : 0x00u;
+        } else {
+            al = sum;
+        }
+        out_b = static_cast<uint8_t>(al ^ 0x80u);
+        eax = (eax & 0xFFFF0000u) | (static_cast<uint32_t>(ah) << 8) | out_b;
+    };
+
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uint8_t s_l = src[ecx];
+        uint32_t bp_sum = (ebp & 0xFFFFu) + static_cast<uint32_t>(frac_step);
+        uint32_t cf = (bp_sum >> 16) & 1u;
+        ebp = (ebp & 0xFFFF0000u) | (bp_sum & 0xFFFFu);
+        ecx = ecx + int_step + cf;
+        mix_ch(s_l, vol_l, dst[0]);
+        uint8_t s_r = src[ecx];
+        mix_ch(s_r, vol_r, dst[1]);
+        dst += 2;
+    }
+
+    uint32_t zero = 0u;
+    std::memcpy(mem + fs_base + off_cnt, &zero, 4);
+    cpu.regs[0] = eax;
+    cpu.regs[1] = ecx;
+    cpu.regs[5] = ebp;
+    cpu.regs[7] = edi + cnt * 2u;
+    // Flags after final `sub dword fs:[off_cnt], 1` yielding 0 (ZF=1, PF=1, CF=SF=OF=AF=0)
+    cpu.eflags = (cpu.eflags & ~kArithFlagsMask) | FLAG_ZF | FLAG_PF;
+    cpu.eip += 115u;
+    cpu.cycle_count += static_cast<uint64_t>(cnt) * 32u;
+    return true;
+}
+
+} // namespace
+
+bool RecompRuntime::RunFastFlat32(uint32_t max_steps) {
 
     uint8_t* const mem = cpu_.mem;
     const uint32_t mem_size = cpu_.mem_size;
@@ -760,7 +1463,7 @@ bool RecompRuntime::RunFastFlat32(uint32_t max_steps) {
     uint32_t* const regs = cpu_.regs;
     uint32_t eip = cpu_.eip;
 
-    LazyOp lf_op = LF_NONE;
+    uint8_t lf_op = LF_NONE;
     uint32_t lf_res = 0;
     uint32_t lf_a = 0;
     uint32_t lf_b = 0;
@@ -1122,6 +1825,16 @@ L_start_batch:
         uint32_t run_n = std::min<uint32_t>(remaining, 4096u);
         uint32_t done = 0;
         while (done < run_n && !cpu_.halted) {
+            if (__builtin_expect(cpu_.seg_base[1] != 0 &&
+                                 cpu_.seg_base[1] + cpu_.eip + 115u <= mem_size &&
+                                 mem[cpu_.seg_base[1] + cpu_.eip] == 0x8A &&
+                                 mem[cpu_.seg_base[1] + cpu_.eip + 3] == 0x64 &&
+                                 mem[cpu_.seg_base[1] + cpu_.eip + 4] == 0x66, 0)) {
+                if (FastHmiStereoMix8(cpu_)) {
+                    done++;
+                    continue;
+                }
+            }
             if (!StepOne()) return false;
             done++;
             if ((cpu_.seg_base[0] | cpu_.seg_base[1] | cpu_.seg_base[2] | cpu_.seg_base[3]) == 0 &&
@@ -1156,6 +1869,12 @@ L_tick: {
 }
 
 L_slow: {
+    if (__builtin_expect(mirror_cache_.capture_pending == 2 && op == 0x8F &&
+                         mem[eip] == 0x05 && mem[eip + 1] == 0xB8 && mem[eip + 2] == 0x70 &&
+                         mem[eip + 3] == 0x36 && mem[eip + 4] == 0x00, 0)) {
+        SaveMirrorRect(cpu_, 1, mirror_cache_);
+        mirror_cache_.capture_pending = 0;
+    }
     uint32_t fast_done = batch_size - tick_rem;
     cpu_.cycle_count += fast_done; // StepOne adds +1 for the current instruction
     uint32_t total_done = fast_done + 1u;
@@ -1187,6 +1906,10 @@ L_90:
     DISPATCH_NEXT();
 
 L_inc32: {
+    if (__builtin_expect(op == 0x47 && mem[eip] == 0x8A && mem[eip + 1] == 0x6C, 0)) {
+        FastResult fr = FastBlitZTestedSpan(cpu_, eip, safe_eip, 0x47);
+        if (fr.hit) { eip = fr.eip; lf_res = fr.lf_res; lf_op = fr.lf_op; CHECK_EIP_AND_NEXT(); }
+    }
     sync_cf_only();
     int r = op & 7;
     lf_a = regs[r];
@@ -1197,6 +1920,10 @@ L_inc32: {
 }
 
 L_dec32: {
+    if (__builtin_expect(op == 0x4F && mem[eip] == 0x8A && mem[eip + 1] == 0x6C, 0)) {
+        FastResult fr = FastBlitZTestedSpan(cpu_, eip, safe_eip, 0x4F);
+        if (fr.hit) { eip = fr.eip; lf_res = fr.lf_res; lf_op = fr.lf_op; CHECK_EIP_AND_NEXT(); }
+    }
     sync_cf_only();
     int r = op & 7;
     lf_a = regs[r];
@@ -1309,14 +2036,15 @@ L_8A: { // MOV r8, r/m8 (+ exact fusion for 15-byte LUT scanline loop & 18-byte 
                 CHECK_EIP_AND_NEXT();
             }
         }
-        // Pattern 2 (18 bytes): mov al,[esi]; inc esi; cmp al,ah; jb +6; cmp al,dh; jae +2; add al,dl; mov [edi],al; inc edi; dec ecx; jnz -18
+        // Pattern 2 (19 bytes at 0x0023B52F): mov al,[esi]; inc esi; cmp al,ah; jb +6; cmp al,dh; jae +2; add al,dl; mov [edi],al; inc edi; dec ecx; jnz -19 (0xED)
         if (mem[eip + 1] == 0x38 && mem[eip + 2] == 0xE0 &&
             mem[eip + 3] == 0x72 && mem[eip + 4] == 0x06 &&
             mem[eip + 5] == 0x38 && mem[eip + 6] == 0xF0 &&
             mem[eip + 7] == 0x73 && mem[eip + 8] == 0x02 &&
             mem[eip + 9] == 0x02 && mem[eip + 10] == 0xC2 &&
             mem[eip + 11] == 0x88 && mem[eip + 12] == 0x07 && mem[eip + 13] == 0x47 &&
-            mem[eip + 14] == 0x49 && mem[eip + 15] == 0x75 && mem[eip + 16] == 0xEE) {
+            mem[eip + 14] == 0x49 && mem[eip + 15] == 0x75 &&
+            (mem[eip + 16] == 0xED || mem[eip + 16] == 0xEE)) {
             uint32_t n = regs[1];
             uint32_t s = regs[6];
             uint32_t d = regs[7];
@@ -1352,6 +2080,10 @@ L_8A: { // MOV r8, r/m8 (+ exact fusion for 15-byte LUT scanline loop & 18-byte 
                 CHECK_EIP_AND_NEXT();
             }
         }
+    }
+    if (__builtin_expect(mrm == 0x6C && mem[eip] == 0x24 && mem[eip + 1] == 0x02, 0)) {
+        FastResult fr = FastBlitOpaqueSpan(cpu_, eip, safe_eip);
+        if (fr.hit) { eip = fr.eip; lf_a = fr.lf_a; lf_res = fr.lf_res; lf_op = fr.lf_op; CHECK_EIP_AND_NEXT(); }
     }
     uint8_t val = ((mrm >> 6) == 3) ? get_r8(mrm & 7) : rd8(decode_ea32(mrm));
     set_r8((mrm >> 3) & 7, val);
@@ -1862,6 +2594,10 @@ L_FD:
 
 L_8B: { // MOV r32, r/m32
     uint8_t mrm = mem[eip++];
+    if (__builtin_expect(mrm == 0x07 && mem[eip] == 0xA9 && mem[eip + 5] == 0x74, 0)) {
+        FastResult fr = FastScanlineZeroCheck(cpu_, eip, safe_eip);
+        if (fr.hit) { eip = fr.eip; lf_a = fr.lf_a; lf_b = fr.lf_b; lf_res = fr.lf_res; lf_op = fr.lf_op; CHECK_EIP_AND_NEXT(); }
+    }
     uint32_t val = ((mrm >> 6) == 3) ? regs[mrm & 7] : rd32(decode_ea32(mrm));
     regs[(mrm >> 3) & 7] = val;
     DISPATCH_NEXT();
@@ -1904,6 +2640,10 @@ L_C6: { // MOV r/m8, imm8
 
 L_C7: { // MOV r/m32, imm32
     uint8_t mrm = mem[eip++];
+    if (__builtin_expect(mrm == 0x05 && mem[eip + 8] == 0xC7 && mem[eip + 9] == 0x05, 0)) {
+        uint32_t next_eip = FastMirrorCadence(cpu_, eip, safe_eip, mirror_cache_);
+        if (next_eip != 0u) { eip = next_eip; CHECK_EIP_AND_NEXT(); }
+    }
     if ((mrm >> 6) == 3) {
         regs[mrm & 7] = f32();
     } else {
@@ -1933,6 +2673,10 @@ L_alu32: { // ADD(0), OR(1), AND(4), SUB(5), XOR(6), CMP(7) r/m32, r32 | r32, r/
     uint8_t kind = (op >> 3) & 7;
     bool dir_reg = (op & 2) != 0;
     uint8_t mrm = mem[eip++];
+    if (__builtin_expect(op == 0x03 && mrm == 0xC2 && mem[eip] == 0x03 && mem[eip + 2] == 0x0F, 0)) {
+        FastResult fr = FastMipmapUVSpan(cpu_, eip, safe_eip);
+        if (fr.hit) { eip = fr.eip; lf_a = fr.lf_a; lf_b = fr.lf_b; lf_res = fr.lf_res; lf_op = fr.lf_op; CHECK_EIP_AND_NEXT(); }
+    }
     uint8_t reg = (mrm >> 3) & 7;
     uint32_t addr = 0;
     bool is_mem = ((mrm >> 6) != 3);
@@ -2120,10 +2864,16 @@ L_E2: { // LOOP rel8
 
 L_E8: { // CALL rel32
     int32_t rel = static_cast<int32_t>(f32());
+    uint32_t target = static_cast<uint32_t>(static_cast<int64_t>(eip) + rel);
+    if (__builtin_expect(target + 160u < safe_eip &&
+                         mem[target] == 0xA1 && mem[target + 11] == 0x0F && mem[target + 12] == 0xAC, 0)) {
+        FastResult fr = FastMatrix3x3(cpu_, target, eip, safe_eip);
+        if (fr.hit) { eip = fr.eip; lf_a = fr.lf_a; lf_b = fr.lf_b; lf_res = fr.lf_res; lf_op = fr.lf_op; CHECK_EIP_AND_NEXT(); }
+    }
     uint32_t sp = regs[4] - 4u;
     regs[4] = sp;
     wr32(sp, eip);
-    eip = static_cast<uint32_t>(static_cast<int64_t>(eip) + rel);
+    eip = target;
     CHECK_EIP_AND_NEXT();
 }
 

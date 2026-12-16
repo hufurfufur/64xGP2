@@ -70,6 +70,12 @@ bool HALDosDpmi::Initialize(const gp2::byoa::BYOALoader& byoa, HALVideo* video, 
     irq0_since_vga_frame_ = 0;
     vga_frame_bytes_ = 0;
     in_race_cached_ = false;
+    prev_in_race_ = false;
+    left_race_for_menu_ = false;
+    auto_unpause_armed_ = false;
+    auto_unpause_vga_frames_ = 0;
+    auto_unpause_attempts_ = 0;
+    auto_unpause_at_ = std::chrono::steady_clock::now();
     last_irq0_time_ = std::chrono::steady_clock::now();
     last_vga_frame_time_ = last_irq0_time_;
     kbd_last_scancode_ = 0;
@@ -113,10 +119,10 @@ void HALDosDpmi::Shutdown() {
 
 bool HALDosDpmi::NeedsMinHoldScancode(uint8_t sc) {
     // GP2 polls the keyboard at ~16 Hz (~62.5 ms). Hold D-Pad (Up/Down/Left/Right),
-    // ENTER (0x1C), BACK/ESC (0x01), SPACE (0x39), and cockpit pit-LCD mirror keys
-    // for >= 115 ms when triggered via SetKeyState so short taps are never missed.
+    // ENTER (0x1C), BACK/ESC (0x01), PAUSE/'P' (0x19), SPACE (0x39), and cockpit pit-LCD
+    // mirror keys for >= 115 ms when triggered via SetKeyState so short taps are never missed.
     return sc == 0x48u || sc == 0x50u || sc == 0x4Bu || sc == 0x4Du ||
-           sc == 0x1Cu || sc == 0x01u || sc == 0x39u ||
+           sc == 0x1Cu || sc == 0x01u || sc == 0x19u || sc == 0x39u ||
            sc == 0x1Eu || sc == 0x2Cu || sc == 0x33u || sc == 0x34u;
 }
 
@@ -1552,6 +1558,9 @@ void HALDosDpmi::OnVideoMemoryWrite(uint32_t guest_addr, uint32_t size) {
             vga_frame_bytes_ = 0;
             irq0_since_vga_frame_ = 0;
             last_vga_frame_time_ = std::chrono::steady_clock::now();
+            if (auto_unpause_armed_) {
+                auto_unpause_vga_frames_++;
+            }
         }
     } else if (guest_addr >= 0xE0000000u) {
         video_->WriteLfbMemory(guest_addr - 0xE0000000u, size);
@@ -1560,6 +1569,9 @@ void HALDosDpmi::OnVideoMemoryWrite(uint32_t guest_addr, uint32_t size) {
             vga_frame_bytes_ = 0;
             irq0_since_vga_frame_ = 0;
             last_vga_frame_time_ = std::chrono::steady_clock::now();
+            if (auto_unpause_armed_) {
+                auto_unpause_vga_frames_++;
+            }
         }
     }
 }
@@ -1741,6 +1753,47 @@ void HALDosDpmi::OnStepTick(gp2::recomp::X86CPUState& cpu) {
 void HALDosDpmi::OnFrameTick(gp2::recomp::X86CPUState& cpu) {
     const auto now = std::chrono::steady_clock::now();
     in_race_cached_ = IsInGp2RaceMode(cpu);
+
+    // Track 3D Cockpit -> 2D ESC Menu -> Return to Cockpit transitions.
+    // GP2 automatically enters PAUSED mode on Return to Cockpit; once the cockpit fade-in
+    // finishes (~300 ms and >= 2 VGA frames), send a single 'P' (0x19, 115 ms hold) if GP2's
+    // internal pause flag (0x00363F06 == 0xFFFF) is active so racing resumes seamlessly.
+    if (prev_in_race_ && !in_race_cached_) {
+        left_race_for_menu_ = true;
+        auto_unpause_armed_ = false;
+        auto_unpause_vga_frames_ = 0;
+        auto_unpause_attempts_ = 0;
+    } else if (!prev_in_race_ && in_race_cached_) {
+        if (left_race_for_menu_) {
+            left_race_for_menu_ = false;
+            auto_unpause_armed_ = true;
+            auto_unpause_vga_frames_ = 0;
+            auto_unpause_attempts_ = 0;
+            auto_unpause_at_ = now + std::chrono::milliseconds(300);
+        }
+    }
+    prev_in_race_ = in_race_cached_;
+
+    if (auto_unpause_armed_ && in_race_cached_) {
+        const bool is_gp2_paused =
+            (cpu.mem_size > 0x00363F08u && cpu.read16(0x00363F06u) == 0xFFFFu);
+        if (!is_gp2_paused) {
+            // Already running (either unpaused cleanly or fresh race start) -> disarm immediately
+            auto_unpause_armed_ = false;
+        } else if (now >= auto_unpause_at_ && auto_unpause_vga_frames_ >= 2u) {
+            // GP2 is still in PAUSED state after returning from ESC menu; send a 115ms 'P' pulse.
+            // If GP2 was still finishing its cockpit fade-in and ignored the pulse, re-check in 300ms
+            // (disarms on the very next frame the moment 0x00363F06 flips back to 0x0000).
+            PushKey('p', 0x19u);
+            auto_unpause_attempts_++;
+            if (auto_unpause_attempts_ >= 8u) {
+                auto_unpause_armed_ = false;
+            } else {
+                auto_unpause_at_ = now + std::chrono::milliseconds(300);
+            }
+        }
+    }
+
     if (has_deferred_releases_.load(std::memory_order_acquire)) {
         ProcessDeferredKeyReleases(now);
     }
