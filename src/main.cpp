@@ -141,7 +141,9 @@ int main(int argc, char* argv[]) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
 #ifdef __ANDROID__
     // Handle raw normalized SDL_FINGER* coordinates directly (immune to Android status bar & DPI)
-    SDL_SetHint(SDL_HINT_ANDROID_SEPARATE_MOUSE_AND_TOUCH, "1");
+    // Disable SDL2 synthetic mouse events from touch so touch & mouse paths never collide.
+    SDL_SetHint("SDL_TOUCH_MOUSE_EVENTS", "0");
+    SDL_SetHint("SDL_MOUSE_TOUCH_EVENTS", "0");
 #endif
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
