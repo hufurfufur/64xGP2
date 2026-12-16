@@ -44,6 +44,9 @@ public:
     // Converts active VGA/VESA buffer + DAC palette into RGBA8888 and uploads to SDL_Texture
     void Present(SDL_Renderer* renderer, int dst_w, int dst_h);
 
+    // Drops the cached GPU texture (e.g. after SDL_RENDER_DEVICE_RESET on Android resume)
+    void InvalidateTexture();
+
 private:
     void RebuildTexture(SDL_Renderer* renderer, int w, int h);
     void InitDefaultPalette();

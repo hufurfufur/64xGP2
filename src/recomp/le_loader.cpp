@@ -176,21 +176,32 @@ bool LELoader::LoadFromBytes(const std::vector<uint8_t>& file_bytes, LELoadedIma
         return false;
     }
 
-    // Parse Object Table
+    // Parse Object Table and relocate objects into extended memory (>= 0x00200000, 64KB-aligned)
+    // so code/data never collide with conventional DOS memory (< 0xA0000) or VGA VRAM (0xA0000..0xBFFFF).
     out_image.objects.reserve(obj_cnt);
+    uint32_t next_load_addr = 0x00200000u;
     uint32_t max_linear_end = 0;
     for (uint32_t i = 0; i < obj_cnt; ++i) {
         const uint8_t* eo = &file_bytes[obj_tab_abs + i * 24u];
         LEObjectInfo obj;
         obj.index = i + 1;
         obj.virtual_size = ReadU32(eo + 0);
-        obj.reloc_base = ReadU32(eo + 4);
+        const uint32_t preferred_base = ReadU32(eo + 4);
         obj.flags = ReadU32(eo + 8);
         obj.page_map_index = ReadU32(eo + 12);
         obj.page_count = ReadU32(eo + 16);
+
+        if (preferred_base < 0x00110000u || preferred_base < next_load_addr) {
+            obj.reloc_base = next_load_addr;
+        } else {
+            obj.reloc_base = (preferred_base + 0xFFFFu) & ~0xFFFFu;
+        }
+        const uint32_t span = std::max(obj.virtual_size, obj.page_count * page_size);
+        next_load_addr = (obj.reloc_base + span + 0xFFFFu) & ~0xFFFFu;
+
         out_image.objects.push_back(obj);
 
-        const uint64_t obj_end = static_cast<uint64_t>(obj.reloc_base) + obj.virtual_size;
+        const uint64_t obj_end = static_cast<uint64_t>(obj.reloc_base) + span;
         if (obj_end > max_linear_end) {
             max_linear_end = static_cast<uint32_t>(obj_end);
         }

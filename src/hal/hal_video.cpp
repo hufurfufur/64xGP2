@@ -19,10 +19,15 @@ bool HALVideo::Initialize(SDL_Renderer* renderer) {
 }
 
 void HALVideo::Shutdown() {
+    InvalidateTexture();
+}
+
+void HALVideo::InvalidateTexture() {
     if (texture_) {
         SDL_DestroyTexture(texture_);
         texture_ = nullptr;
     }
+    dirty_ = true;
 }
 
 void HALVideo::InitDefaultPalette() {
@@ -54,12 +59,18 @@ void HALVideo::RebuildTexture(SDL_Renderer* renderer, int w, int h) {
         texture_ = nullptr;
     }
     texture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, w, h);
-    indexed_fb_.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
-    rgba_fb_.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0xFF000000u);
+    const size_t px_count = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (indexed_fb_.size() != px_count) {
+        indexed_fb_.assign(px_count, 0);
+    }
+    if (rgba_fb_.size() != px_count) {
+        rgba_fb_.assign(px_count, 0xFF000000u);
+    }
     dirty_ = true;
 }
 
 void HALVideo::SetMode(uint16_t mode) {
+    const bool keep_mem = (mode & 0x8000u) != 0;
     current_mode_ = mode & 0x3FFFu;
     if (current_mode_ == 0x12) {
         mode_kind_ = VideoModeKind::VgaMode12h;
@@ -82,7 +93,18 @@ void HALVideo::SetMode(uint16_t mode) {
         width_ = 640;
         height_ = 400;
     }
-    indexed_fb_.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_), 0);
+    vesa_bank_ = 0;
+    pan_x_ = 0;
+    pan_y_ = 0;
+    if (!keep_mem) {
+        indexed_fb_.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_), 0);
+        std::fill(vesa_lfb_.begin(), vesa_lfb_.end(), 0);
+        for (auto& p : planes_) {
+            std::fill(p.begin(), p.end(), 0);
+        }
+    } else if (indexed_fb_.size() != static_cast<size_t>(width_) * static_cast<size_t>(height_)) {
+        indexed_fb_.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_), 0);
+    }
     rgba_fb_.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_), 0xFF000000u);
     dirty_ = true;
 }
@@ -242,7 +264,13 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
             }
         }
 
-        SDL_UpdateTexture(texture_, nullptr, rgba_fb_.data(), width_ * 4);
+        if (SDL_UpdateTexture(texture_, nullptr, rgba_fb_.data(), width_ * 4) != 0) {
+            // Texture may have been invalidated by Android GL context reset; recreate and retry
+            RebuildTexture(renderer, width_, height_);
+            if (texture_) {
+                SDL_UpdateTexture(texture_, nullptr, rgba_fb_.data(), width_ * 4);
+            }
+        }
         dirty_ = false;
     }
 

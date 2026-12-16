@@ -1,8 +1,10 @@
 #include "engine/gp2_engine.h"
 
 #include <SDL.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 
 #ifdef __ANDROID__
@@ -21,8 +23,29 @@ std::atomic<bool> g_touch_throttle{false};
 std::atomic<bool> g_touch_brake{false};
 std::atomic<bool> g_touch_gear_up{false};
 std::atomic<bool> g_touch_gear_down{false};
-gp2::engine::GP2Engine* g_engine_ptr = nullptr;
+std::atomic<gp2::engine::GP2Engine*> g_engine_ptr{nullptr};
+std::mutex g_jni_mutex;
 std::string g_jni_byoa_path;
+
+void MapWindowToGameCoords(int win_x, int win_y, int win_w, int win_h, int& out_x, int& out_y) {
+    if (win_w <= 0 || win_h <= 0) {
+        out_x = 320;
+        out_y = 240;
+        return;
+    }
+    const float src_aspect = 4.0f / 3.0f;
+    const float dst_aspect = static_cast<float>(win_w) / static_cast<float>(win_h);
+    int rx = 0, ry = 0, rw = win_w, rh = win_h;
+    if (dst_aspect > src_aspect) {
+        rw = static_cast<int>(win_h * src_aspect);
+        rx = (win_w - rw) / 2;
+    } else {
+        rh = static_cast<int>(win_w / src_aspect);
+        ry = (win_h - rh) / 2;
+    }
+    out_x = std::clamp(((win_x - rx) * 640) / (rw > 0 ? rw : 1), 0, 639);
+    out_y = std::clamp(((win_y - ry) * 480) / (rh > 0 ? rh : 1), 0, 479);
+}
 
 uint8_t SdlKeyToDosScancode(SDL_Keycode key, uint8_t& out_ascii) {
     out_ascii = 0;
@@ -61,6 +84,7 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeSetByoaPath(JNIEnv* env, jobject
     if (!jpath) return;
     const char* cstr = env->GetStringUTFChars(jpath, nullptr);
     if (cstr) {
+        std::lock_guard<std::mutex> lk(g_jni_mutex);
         g_jni_byoa_path = cstr;
         env->ReleaseStringUTFChars(jpath, cstr);
     }
@@ -81,8 +105,8 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeSetTouchControls(JNIEnv* /*env*/
 JNIEXPORT void JNICALL
 Java_com_gp2recomp_android_GP2SDLActivity_nativeSendKey(JNIEnv* /*env*/, jobject /*thiz*/,
                                                         jint ascii, jint scancode) {
-    if (g_engine_ptr) {
-        g_engine_ptr->hal().PushKey(static_cast<uint8_t>(ascii), static_cast<uint8_t>(scancode));
+    if (auto* eng = g_engine_ptr.load()) {
+        eng->hal().PushKey(static_cast<uint8_t>(ascii), static_cast<uint8_t>(scancode));
     }
 }
 
@@ -96,7 +120,10 @@ int main(int argc, char* argv[]) {
     }
 
     gp2::engine::EngineConfig cfg;
-    cfg.byoa_dir = g_jni_byoa_path;
+    {
+        std::lock_guard<std::mutex> lk(g_jni_mutex);
+        cfg.byoa_dir = g_jni_byoa_path;
+    }
     if (cfg.byoa_dir.empty() && argc > 1 && argv[1]) {
         cfg.byoa_dir = argv[1];
     }
@@ -147,7 +174,7 @@ int main(int argc, char* argv[]) {
         return 3;
     }
 
-    g_engine_ptr = &engine;
+    g_engine_ptr.store(&engine);
     GP2_LOG("Booted BYOA image: entry=0x%08X objects=%zu fixups=%u",
             engine.image().entry_linear_eip,
             engine.image().objects.size(),
@@ -159,6 +186,8 @@ int main(int argc, char* argv[]) {
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
                 running = false;
+            } else if (ev.type == SDL_RENDER_TARGETS_RESET || ev.type == SDL_RENDER_DEVICE_RESET) {
+                engine.OnRenderDeviceReset();
             } else if (ev.type == SDL_KEYDOWN) {
                 uint8_t ascii = 0;
                 uint8_t sc = SdlKeyToDosScancode(ev.key.keysym.sym, ascii);
@@ -168,9 +197,15 @@ int main(int argc, char* argv[]) {
             } else if (ev.type == SDL_MOUSEMOTION) {
                 int w = 1280, h = 720;
                 SDL_GetWindowSize(window, &w, &h);
-                engine.hal().touch_state().mouse_x = (ev.motion.x * 640) / (w > 0 ? w : 1);
-                engine.hal().touch_state().mouse_y = (ev.motion.y * 480) / (h > 0 ? h : 1);
+                MapWindowToGameCoords(ev.motion.x, ev.motion.y, w, h,
+                                      engine.hal().touch_state().mouse_x,
+                                      engine.hal().touch_state().mouse_y);
             } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
+                int w = 1280, h = 720;
+                SDL_GetWindowSize(window, &w, &h);
+                MapWindowToGameCoords(ev.button.x, ev.button.y, w, h,
+                                      engine.hal().touch_state().mouse_x,
+                                      engine.hal().touch_state().mouse_y);
                 uint16_t mask = (ev.button.button == SDL_BUTTON_LEFT) ? 1u : 2u;
                 if (ev.type == SDL_MOUSEBUTTONDOWN) engine.hal().touch_state().mouse_buttons |= mask;
                 else engine.hal().touch_state().mouse_buttons &= ~mask;
@@ -190,7 +225,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    g_engine_ptr = nullptr;
+    g_engine_ptr.store(nullptr);
     engine.Shutdown();
     if (renderer) SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

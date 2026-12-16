@@ -17,6 +17,7 @@ enum EFlagsBits : uint32_t {
     FLAG_AF = 1u << 4,
     FLAG_ZF = 1u << 6,
     FLAG_SF = 1u << 7,
+    FLAG_IF = 1u << 9,
     FLAG_DF = 1u << 10,
     FLAG_OF = 1u << 11,
 };
@@ -83,6 +84,7 @@ struct X86CPUState {
     bool af() const { return (eflags & FLAG_AF) != 0; }
     bool zf() const { return (eflags & FLAG_ZF) != 0; }
     bool sf() const { return (eflags & FLAG_SF) != 0; }
+    bool iflag() const { return (eflags & FLAG_IF) != 0; }
     bool df() const { return (eflags & FLAG_DF) != 0; }
     bool of() const { return (eflags & FLAG_OF) != 0; }
 
@@ -114,6 +116,15 @@ struct X86CPUState {
     void write16(uint32_t addr, uint16_t v);
     void write32(uint32_t addr, uint32_t v);
 
+    void push16(uint16_t v) {
+        regs[4] -= 2;
+        write16(regs[4], v);
+    }
+    uint16_t pop16() {
+        uint16_t v = read16(regs[4]);
+        regs[4] += 2;
+        return v;
+    }
     void push32(uint32_t v) {
         regs[4] -= 4;
         write32(regs[4], v);

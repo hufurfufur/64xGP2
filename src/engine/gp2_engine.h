@@ -15,13 +15,14 @@ namespace gp2::engine {
 struct EngineConfig {
     std::string byoa_dir;
     std::string save_dir;
-    uint32_t cpu_cycles_per_frame = 50000;
+    uint32_t cpu_cycles_per_frame = 120000;
 };
 
 class GP2Engine {
 public:
     bool Boot(const EngineConfig& config, SDL_Renderer* renderer, std::string& out_error);
     bool StepFrame(SDL_Renderer* renderer, int render_w, int render_h);
+    void OnRenderDeviceReset();
     void Shutdown();
 
     bool is_running() const { return initialized_ && !runtime_.cpu().halted; }

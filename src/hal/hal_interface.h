@@ -22,6 +22,12 @@ public:
     // Video memory write notification (VGA 0xA0000..0xBFFFF or VESA LFB)
     virtual void OnVideoMemoryWrite(uint32_t guest_addr, uint32_t size) = 0;
     virtual void OnFrameTick(gp2::recomp::X86CPUState& cpu) = 0;
+
+    // Periodic CPU step hook (for firing PIT IRQ0 / keyboard IRQ1 during execution)
+    virtual void OnStepTick(gp2::recomp::X86CPUState& /*cpu*/) {}
+
+    // Resolve DPMI selector base address (0 for flat CS/DS/SS selectors)
+    virtual uint32_t ResolveSelectorBase(uint16_t /*selector*/) const { return 0; }
 };
 
 } // namespace gp2::hal

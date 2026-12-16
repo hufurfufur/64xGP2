@@ -1,5 +1,7 @@
 #include "gp2_engine.h"
 
+#include <chrono>
+
 namespace gp2::engine {
 
 bool GP2Engine::Boot(const EngineConfig& config, SDL_Renderer* renderer, std::string& out_error) {
@@ -34,7 +36,22 @@ bool GP2Engine::StepFrame(SDL_Renderer* renderer, int render_w, int render_h) {
         return false;
     }
 
-    runtime_.RunSlice(config_.cpu_cycles_per_frame);
+    const auto start = std::chrono::steady_clock::now();
+    constexpr uint32_t kChunk = 20000;
+    uint32_t executed = 0;
+    while (executed < config_.cpu_cycles_per_frame && !runtime_.cpu().halted) {
+        uint32_t slice = std::min(kChunk, config_.cpu_cycles_per_frame - executed);
+        runtime_.RunSlice(slice);
+        executed += slice;
+        if (executed >= 30000) {
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - start)
+                                  .count();
+            if (elapsed_ms >= 14) {
+                break;
+            }
+        }
+    }
 
     if (renderer) {
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
@@ -43,6 +60,12 @@ bool GP2Engine::StepFrame(SDL_Renderer* renderer, int render_w, int render_h) {
         SDL_RenderPresent(renderer);
     }
     return !runtime_.cpu().halted;
+}
+
+void GP2Engine::OnRenderDeviceReset() {
+    if (initialized_) {
+        video_.InvalidateTexture();
+    }
 }
 
 void GP2Engine::Shutdown() {
