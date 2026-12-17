@@ -1,4 +1,5 @@
 #include "engine/gp2_engine.h"
+#include "platform/crash_logger.h"
 
 #include <SDL.h>
 #include <algorithm>
@@ -97,6 +98,21 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeSetByoaPath(JNIEnv* env, jobject
 }
 
 JNIEXPORT void JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeSetCrashLogConfig(JNIEnv* env, jobject /*thiz*/,
+                                                                  jstring jprimary,
+                                                                  jstring jsecondary,
+                                                                  jstring jdevice) {
+    const char* p = jprimary ? env->GetStringUTFChars(jprimary, nullptr) : nullptr;
+    const char* s = jsecondary ? env->GetStringUTFChars(jsecondary, nullptr) : nullptr;
+    const char* d = jdevice ? env->GetStringUTFChars(jdevice, nullptr) : nullptr;
+    gp2::platform::ConfigureCrashLogger(p, s, d);
+    gp2::platform::InstallNativeCrashHandlers();
+    if (p) env->ReleaseStringUTFChars(jprimary, p);
+    if (s) env->ReleaseStringUTFChars(jsecondary, s);
+    if (d) env->ReleaseStringUTFChars(jdevice, d);
+}
+
+JNIEXPORT void JNICALL
 Java_com_gp2recomp_android_GP2SDLActivity_nativeSetTouchControls(JNIEnv* /*env*/, jobject /*thiz*/,
                                                                  jfloat steer, jboolean throttle,
                                                                  jboolean brake, jboolean gear_up,
@@ -138,6 +154,7 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeIsInRaceMode(JNIEnv* /*env*/, jo
 #endif
 
 int main(int argc, char* argv[]) {
+    gp2::platform::InstallNativeCrashHandlers();
     // Crisp nearest-neighbor scaling (eliminates blurry bilinear filtering on 320x200 VGA)
     SDL_SetHint("SDL_RENDER_SCALE_QUALITY", "0");
 #ifdef __ANDROID__
@@ -199,6 +216,11 @@ int main(int argc, char* argv[]) {
     if (!renderer) {
         renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     }
+    const char* renderer_name = "unknown";
+    SDL_RendererInfo rinfo{};
+    if (renderer && SDL_GetRendererInfo(renderer, &rinfo) == 0 && rinfo.name) {
+        renderer_name = rinfo.name;
+    }
 
     gp2::engine::GP2Engine engine;
     std::string boot_err;
@@ -219,7 +241,18 @@ int main(int argc, char* argv[]) {
             engine.image().fixups.total_sites);
 
     bool running = true;
+    uint64_t frame_counter = 0;
     while (running && engine.is_running()) {
+        gp2::platform::CrashRuntimeState cstate{};
+        cstate.video_mode = engine.video().current_mode();
+        cstate.video_w = engine.video().width();
+        cstate.video_h = engine.video().height();
+        cstate.in_race = engine.is_in_race_mode();
+        cstate.gles_active = engine.video().is_gles_active();
+        cstate.frame_count = frame_counter++;
+        gp2::platform::UpdateCrashRuntimeState(cstate, &engine.runtime().cpu(),
+                                               renderer_name, engine.video().gl_info());
+
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
@@ -276,6 +309,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    gp2::platform::ClearCrashCpuPointer();
     g_engine_ptr.store(nullptr);
     engine.Shutdown();
     if (renderer) SDL_DestroyRenderer(renderer);

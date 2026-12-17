@@ -5,4 +5,6 @@
     <string name="byoa_desc">This native ARM64 port contains zero copyrighted game assets. Select the folder on your device containing your original MS-DOS Grand Prix 2 files (GP2.EXE, CIRCUITS, GAMEJAMS, SOUND, BITMAPS).</string>
     <string name="btn_select_folder">Select Grand Prix 2 Folder (SAF)</string>
     <string name="btn_launch_game">Launch Grand Prix 2</string>
+    <string name="btn_share_crash">Son çökme kaydını kopyala / paylaş</string>
+    <string name="btn_clear_crash">Sil</string>
 </resources>

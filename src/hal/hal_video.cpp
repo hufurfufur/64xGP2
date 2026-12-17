@@ -1,6 +1,7 @@
 #include "hal_video.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #ifdef __ANDROID__
@@ -281,6 +282,14 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
 
     // Flush SDL2 command queue so the EGL/GLES2 context is current and ready
     SDL_RenderFlush(renderer);
+    while (glGetError() != GL_NO_ERROR) {}
+    if (gl_info_[0] == '\0') {
+        const char* vend = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+        const char* rend = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        const char* vers = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        std::snprintf(gl_info_, sizeof(gl_info_), "%s | %s | %s",
+                      vend ? vend : "?", rend ? rend : "?", vers ? vers : "?");
+    }
 
     static const char* kVertSrc =
         "attribute vec2 a_pos;\n"
@@ -378,7 +387,8 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
     gl_loc_uv_  = glGetAttribLocation(prog, "a_uv");
     gl_loc_idx_ = glGetUniformLocation(prog, "u_indexTex");
     gl_loc_pal_ = glGetUniformLocation(prog, "u_palTex");
-    if (gl_loc_pos_ < 0 || gl_loc_uv_ < 0 || gl_loc_idx_ < 0 || gl_loc_pal_ < 0) {
+    if (gl_loc_pos_ < 0 || gl_loc_uv_ < 0 || gl_loc_idx_ < 0 || gl_loc_pal_ < 0 ||
+        !gl_vbo_ || !gl_index_tex_ || !gl_pal_tex_ || glGetError() != GL_NO_ERROR) {
         gl_ready_ = true;
         DestroyGlesResources(true);
         gl_checked_ = true;
@@ -391,6 +401,20 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
 
 bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int dst_h) {
     if (!TryInitGlesPaletteShader(renderer)) return false;
+
+    // Flush SDL2 commands (e.g. RenderClear) before verifying/using GLES2 context
+    SDL_RenderFlush(renderer);
+    if (!glIsProgram(gl_prog_) || !glIsTexture(gl_index_tex_) || !glIsTexture(gl_pal_tex_) || !glIsBuffer(gl_vbo_)) {
+        // Android EGL context silently recreated; rebuild shader resources once or fall back safely to CPU
+        DestroyGlesResources(false);
+        if (!TryInitGlesPaletteShader(renderer)) return false;
+        SDL_RenderFlush(renderer);
+        if (!glIsProgram(gl_prog_)) {
+            DestroyGlesResources(false);
+            gl_checked_ = true;
+            return false;
+        }
+    }
 
     const size_t px_count = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     const uint8_t* src_idx = nullptr;
@@ -418,14 +442,14 @@ bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int
         }
         src_idx = indexed_fb_.data();
     } else if (mode_kind_ == VideoModeKind::Vesa640x480 || mode_kind_ == VideoModeKind::Vesa800x600) {
-        const uint32_t start_off = static_cast<uint32_t>(pan_y_) * static_cast<uint32_t>(width_) + pan_x_;
-        if (start_off + px_count <= vesa_lfb_.size()) {
+        const uint64_t start_off = static_cast<uint64_t>(pan_y_) * static_cast<uint64_t>(width_) + pan_x_;
+        if (start_off <= vesa_lfb_.size() && px_count <= vesa_lfb_.size() - start_off) {
             src_idx = vesa_lfb_.data() + start_off;
         } else {
             if (indexed_fb_.size() != px_count) indexed_fb_.assign(px_count, 0);
             if (dirty_) {
                 for (size_t i = 0; i < px_count; ++i) {
-                    indexed_fb_[i] = (start_off + i < vesa_lfb_.size()) ? vesa_lfb_[start_off + i] : 0;
+                    indexed_fb_[i] = (start_off + i < vesa_lfb_.size()) ? vesa_lfb_[static_cast<size_t>(start_off + i)] : 0;
                 }
             }
             src_idx = indexed_fb_.data();
@@ -434,9 +458,6 @@ bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int
         if (indexed_fb_.size() < px_count) indexed_fb_.resize(px_count, 0);
         src_idx = indexed_fb_.data();
     }
-
-    // Flush SDL2 commands (e.g. RenderClear) before direct GLES2 indexed palette blit
-    SDL_RenderFlush(renderer);
 
     GLint prev_prog = 0, prev_vbo = 0, prev_active = GL_TEXTURE0;
     GLint prev_tex0 = 0, prev_tex1 = 0, prev_unpack = 4;
@@ -591,10 +612,10 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
                 }
             }
         } else if (mode_kind_ == VideoModeKind::Vesa640x480 || mode_kind_ == VideoModeKind::Vesa800x600) {
-            const uint32_t start_off = static_cast<uint32_t>(pan_y_) * static_cast<uint32_t>(width_) + pan_x_;
+            const uint64_t start_off = static_cast<uint64_t>(pan_y_) * static_cast<uint64_t>(width_) + pan_x_;
             const uint32_t* __restrict pal = palette_rgba_.data();
             uint32_t* __restrict dst = rgba_fb_.data();
-            if (start_off + px_count <= vesa_lfb_.size()) {
+            if (start_off <= vesa_lfb_.size() && px_count <= vesa_lfb_.size() - start_off) {
                 const uint8_t* __restrict src = vesa_lfb_.data() + start_off;
                 size_t i = 0;
                 for (; i + 4 <= px_count; i += 4) {
@@ -608,7 +629,7 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
                 }
             } else {
                 for (size_t i = 0; i < px_count; ++i) {
-                    uint8_t idx = (start_off + i < vesa_lfb_.size()) ? vesa_lfb_[start_off + i] : 0;
+                    uint8_t idx = (start_off + i < vesa_lfb_.size()) ? vesa_lfb_[static_cast<size_t>(start_off + i)] : 0;
                     dst[i] = pal[idx];
                 }
             }

@@ -82,6 +82,7 @@ class GP2SDLActivity : SDLActivity() {
     }
 
     external fun nativeSetByoaPath(path: String)
+    external fun nativeSetCrashLogConfig(primaryPath: String, secondaryPath: String, deviceInfo: String)
     external fun nativeSetTouchControls(
         steer: Float,
         throttle: Boolean,
@@ -98,8 +99,17 @@ class GP2SDLActivity : SDLActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashLogger.installJavaHandler(this) {
+            "activity=GP2SDLActivity inRace=${currentRaceMode == true} pitMenu=$pitMenuMode"
+        }
         super.onCreate(savedInstanceState)
         enableImmersiveFullscreen()
+        try {
+            val primary = CrashLogger.getPrimaryCrashFile(this).apply { parentFile?.mkdirs() }.absolutePath
+            val secondary = CrashLogger.getSecondaryCrashFile().absolutePath
+            nativeSetCrashLogConfig(primary, secondary, CrashLogger.getDeviceInfo())
+        } catch (_: UnsatisfiedLinkError) {
+        }
         val byoaPath = intent?.getStringExtra(EXTRA_BYOA_PATH) ?: ""
         if (byoaPath.isNotEmpty()) {
             nativeSetByoaPath(byoaPath)

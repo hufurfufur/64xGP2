@@ -47,6 +47,7 @@ if(ANDROID)
         src/hal/hal_video.cpp
         src/hal/hal_audio.cpp
         src/hal/hal_dos_dpmi.cpp
+        src/platform/crash_logger.cpp
         src/main.cpp
     )
     target_include_directories(main PRIVATE ${SDL2_DIR}/include)
@@ -56,6 +57,7 @@ if(ANDROID)
     find_library(ANDROID_LIB android)
     find_library(LOG_LIB log)
     find_library(GLESV2_LIB GLESv2)
+    find_library(DL_LIB dl)
 
     target_link_libraries(main PRIVATE
         gp2_recomp_core
@@ -64,6 +66,7 @@ if(ANDROID)
         ${ANDROID_LIB}
         ${LOG_LIB}
         ${GLESV2_LIB}
+        ${DL_LIB}
     )
 elseif(NOT GP2_BUILD_TOOLS)
     find_package(SDL2 REQUIRED)
@@ -72,8 +75,9 @@ elseif(NOT GP2_BUILD_TOOLS)
         src/hal/hal_video.cpp
         src/hal/hal_audio.cpp
         src/hal/hal_dos_dpmi.cpp
+        src/platform/crash_logger.cpp
         src/main.cpp
     )
     target_include_directories(gp2recomp_desktop PRIVATE ${SDL2_INCLUDE_DIRS})
-    target_link_libraries(gp2recomp_desktop PRIVATE gp2_recomp_core ${SDL2_LIBRARIES})
+    target_link_libraries(gp2recomp_desktop PRIVATE gp2_recomp_core ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
 endif()

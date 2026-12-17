@@ -50,6 +50,22 @@ public:
     // Drops the cached GPU texture (e.g. after SDL_RENDER_DEVICE_RESET on Android resume)
     void InvalidateTexture();
 
+    bool is_gles_active() const {
+#ifdef __ANDROID__
+        return gl_ready_;
+#else
+        return false;
+#endif
+    }
+
+    const char* gl_info() const {
+#ifdef __ANDROID__
+        return gl_info_;
+#else
+        return "";
+#endif
+    }
+
 private:
     void RebuildTexture(SDL_Renderer* renderer, int w, int h);
     void InitDefaultPalette();
@@ -82,6 +98,7 @@ private:
     int gl_loc_uv_ = -1;
     int gl_loc_idx_ = -1;
     int gl_loc_pal_ = -1;
+    char gl_info_[256]{};
 #endif
 
     // VGA registers

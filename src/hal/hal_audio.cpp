@@ -187,9 +187,9 @@ void HALAudio::PushDmaPcm(const uint8_t* data, uint32_t byte_len, uint32_t sampl
             s1_r = s0_r;
         }
 
-        // Linear interpolation between s0 and s1 (eliminates aliasing buzz)
-        const int32_t l = s0_l + ((static_cast<int32_t>(s1_l - s0_l) * static_cast<int32_t>(frac)) >> 16);
-        const int32_t r_ch = s0_r + ((static_cast<int32_t>(s1_r - s0_r) * static_cast<int32_t>(frac)) >> 16);
+        // Linear interpolation between s0 and s1 (64-bit intermediate prevents int32 overflow on full-scale swings)
+        const int32_t l = s0_l + static_cast<int32_t>((static_cast<int64_t>(s1_l - s0_l) * static_cast<int64_t>(frac)) >> 16);
+        const int32_t r_ch = s0_r + static_cast<int32_t>((static_cast<int64_t>(s1_r - s0_r) * static_cast<int64_t>(frac)) >> 16);
 
         ring[w * 2u + 0u] = static_cast<int16_t>(l);
         ring[w * 2u + 1u] = static_cast<int16_t>(r_ch);

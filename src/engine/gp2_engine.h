@@ -30,9 +30,11 @@ public:
 
     gp2::hal::HALDosDpmi& hal() { return hal_; }
     gp2::hal::HALVideo& video() { return video_; }
+    const gp2::hal::HALVideo& video() const { return video_; }
     const gp2::hal::HALAudio& audio() const { return audio_; }
     gp2::byoa::BYOALoader& byoa() { return byoa_; }
     const gp2::recomp::LELoadedImage& image() const { return image_; }
+    const gp2::recomp::RecompRuntime& runtime() const { return runtime_; }
 
 private:
     bool initialized_ = false;
