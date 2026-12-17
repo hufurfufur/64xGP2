@@ -2,6 +2,7 @@
 
 #include <SDL.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -48,6 +49,13 @@ public:
     // Converts active VGA/VESA buffer + DAC palette into RGBA8888 and uploads to SDL_Texture
     void Present(SDL_Renderer* renderer, int dst_w, int dst_h);
 
+    // Lock-free 3-slot Async Present Ring Buffer (Recomp Thread -> 2nd A75 Present/EGL Thread)
+    void PublishAsyncFrame();
+    bool HasPendingAsyncFrame() const {
+        return published_seq_.load(std::memory_order_acquire) != presented_seq_;
+    }
+    bool PresentLatestAsync(SDL_Renderer* renderer, int dst_w, int dst_h);
+
     // Drops the cached GPU texture (e.g. after SDL_RENDER_DEVICE_RESET on Android resume)
     void InvalidateTexture();
 
@@ -78,6 +86,22 @@ public:
 private:
     void RebuildTexture(SDL_Renderer* renderer, int w, int h);
     void InitDefaultPalette();
+    static SDL_Rect ComputeDstRect(VideoModeKind kind, int src_w, int src_h, int dst_w, int dst_h);
+    void PresentBufferCpu(SDL_Renderer* renderer, VideoModeKind kind, int src_w, int src_h,
+                          const uint8_t* src_idx, const uint32_t* pal_rgba, const SDL_Rect& dst_rect);
+
+    struct PresentSlot {
+        VideoModeKind mode_kind = VideoModeKind::Vesa640x480;
+        int width = 640;
+        int height = 480;
+        std::vector<uint8_t> indexed;
+        std::array<uint32_t, 256> palette_rgba{};
+    };
+    PresentSlot present_ring_[3];
+    std::atomic<int> latest_slot_{-1};
+    std::atomic<int> reading_slot_{-1};
+    std::atomic<uint64_t> published_seq_{0};
+    uint64_t presented_seq_ = 0;
 
     SDL_Texture* texture_ = nullptr;
     uint16_t current_mode_ = 0x03;
@@ -94,16 +118,20 @@ private:
     bool TryInitGlesPaletteShader(SDL_Renderer* renderer);
     void DestroyGlesResources(bool delete_gl_objects);
     bool PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int dst_h);
+    bool PresentBufferGles(SDL_Renderer* renderer, int src_w, int src_h,
+                           const uint8_t* src_idx, const uint32_t* pal_rgba,
+                           bool upload_pixels, bool upload_palette,
+                           const SDL_Rect& dst_rect, int dst_h);
 
     bool gl_checked_ = false;
     bool gl_ready_ = false;
     uint32_t gl_prog_ = 0;
     uint32_t gl_vbo_ = 0;
-    uint32_t gl_index_tex_[2] = {0, 0};
+    uint32_t gl_index_tex_[3] = {0, 0, 0};
     int gl_index_slot_ = 0;
     uint32_t gl_pal_tex_ = 0;
-    int gl_tex_w_[2] = {0, 0};
-    int gl_tex_h_[2] = {0, 0};
+    int gl_tex_w_[3] = {0, 0, 0};
+    int gl_tex_h_[3] = {0, 0, 0};
     uint32_t gl_validate_ctr_ = 0;
     int gl_loc_pos_ = -1;
     int gl_loc_uv_ = -1;

@@ -19,6 +19,17 @@ bool HALVideo::Initialize(SDL_Renderer* renderer) {
     InitDefaultPalette();
     SetMode(0x101); // Prepare 640x480 texture
     SetMode(0x13);
+    for (auto& slot : present_ring_) {
+        slot.indexed.assign(640u * 480u, 0);
+        slot.palette_rgba = palette_rgba_;
+        slot.mode_kind = mode_kind_;
+        slot.width = width_;
+        slot.height = height_;
+    }
+    latest_slot_.store(-1, std::memory_order_relaxed);
+    reading_slot_.store(-1, std::memory_order_relaxed);
+    published_seq_.store(0u, std::memory_order_relaxed);
+    presented_seq_ = 0u;
     RebuildTexture(renderer, width_, height_);
     return true;
 }
@@ -251,6 +262,7 @@ void HALVideo::DestroyGlesResources(bool delete_gl_objects) {
     if (delete_gl_objects && gl_ready_) {
         if (gl_index_tex_[0]) { GLuint t = gl_index_tex_[0]; glDeleteTextures(1, &t); }
         if (gl_index_tex_[1]) { GLuint t = gl_index_tex_[1]; glDeleteTextures(1, &t); }
+        if (gl_index_tex_[2]) { GLuint t = gl_index_tex_[2]; glDeleteTextures(1, &t); }
         if (gl_pal_tex_)      { GLuint t = gl_pal_tex_;      glDeleteTextures(1, &t); }
         if (gl_vbo_)          { GLuint b = gl_vbo_;          glDeleteBuffers(1, &b); }
         if (gl_prog_)         { glDeleteProgram(gl_prog_); }
@@ -261,10 +273,11 @@ void HALVideo::DestroyGlesResources(bool delete_gl_objects) {
     gl_vbo_ = 0;
     gl_index_tex_[0] = 0;
     gl_index_tex_[1] = 0;
+    gl_index_tex_[2] = 0;
     gl_index_slot_ = 0;
     gl_pal_tex_ = 0;
-    gl_tex_w_[0] = gl_tex_w_[1] = 0;
-    gl_tex_h_[0] = gl_tex_h_[1] = 0;
+    gl_tex_w_[0] = gl_tex_w_[1] = gl_tex_w_[2] = 0;
+    gl_tex_h_[0] = gl_tex_h_[1] = gl_tex_h_[2] = 0;
     gl_validate_ctr_ = 0;
     gl_loc_pos_ = -1;
     gl_loc_uv_ = -1;
@@ -373,18 +386,18 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
 
-    // Double-buffered ping-pong indexed textures (texs[0], texs[1]) + palette LUT (texs[2])
+    // Triple-buffered ring indexed textures (texs[0..2]) + palette LUT (texs[3])
     // Prevents Mali-G52 tile-GPU pipeline stalls on glTexSubImage2D!
-    GLuint texs[3]{0, 0, 0};
-    glGenTextures(3, texs);
-    for (int i = 0; i < 3; ++i) {
+    GLuint texs[4]{0, 0, 0, 0};
+    glGenTextures(4, texs);
+    for (int i = 0; i < 4; ++i) {
         glBindTexture(GL_TEXTURE_2D, texs[i]);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
-    glBindTexture(GL_TEXTURE_2D, texs[2]);
+    glBindTexture(GL_TEXTURE_2D, texs[3]);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, palette_rgba_.data());
 
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
@@ -395,17 +408,19 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
     gl_vbo_ = vbo;
     gl_index_tex_[0] = texs[0];
     gl_index_tex_[1] = texs[1];
+    gl_index_tex_[2] = texs[2];
     gl_index_slot_ = 0;
-    gl_pal_tex_ = texs[2];
-    gl_tex_w_[0] = gl_tex_w_[1] = 0;
-    gl_tex_h_[0] = gl_tex_h_[1] = 0;
+    gl_pal_tex_ = texs[3];
+    gl_tex_w_[0] = gl_tex_w_[1] = gl_tex_w_[2] = 0;
+    gl_tex_h_[0] = gl_tex_h_[1] = gl_tex_h_[2] = 0;
     gl_loc_pos_ = glGetAttribLocation(prog, "a_pos");
     gl_loc_uv_  = glGetAttribLocation(prog, "a_uv");
     gl_loc_idx_ = glGetUniformLocation(prog, "u_indexTex");
     gl_loc_pal_ = glGetUniformLocation(prog, "u_palTex");
     const GLenum init_err = glGetError();
     if (gl_loc_pos_ < 0 || gl_loc_uv_ < 0 || gl_loc_idx_ < 0 || gl_loc_pal_ < 0 ||
-        !gl_vbo_ || !gl_index_tex_[0] || !gl_index_tex_[1] || !gl_pal_tex_ || init_err != GL_NO_ERROR) {
+        !gl_vbo_ || !gl_index_tex_[0] || !gl_index_tex_[1] || !gl_index_tex_[2] || !gl_pal_tex_ ||
+        init_err != GL_NO_ERROR) {
         gl_ready_ = true;
         DestroyGlesResources(true);
         gl_checked_ = true;
@@ -419,15 +434,17 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
     return true;
 }
 
-bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int dst_h) {
+bool HALVideo::PresentBufferGles(SDL_Renderer* renderer, int src_w, int src_h,
+                                 const uint8_t* src_idx, const uint32_t* pal_rgba,
+                                 bool upload_pixels, bool upload_palette,
+                                 const SDL_Rect& dst_rect, int dst_h) {
     if (!TryInitGlesPaletteShader(renderer)) return false;
 
-    // Flush SDL2 commands (e.g. RenderClear) before direct GLES2 indexed palette blit
     SDL_RenderFlush(renderer);
-    // Periodically validate GL program (every 64 presents) instead of every frame to avoid Mali driver stalls
     if ((gl_validate_ctr_++ & 63u) == 0u) {
         if (!glIsProgram(gl_prog_) || !glIsTexture(gl_index_tex_[0]) ||
-            !glIsTexture(gl_index_tex_[1]) || !glIsTexture(gl_pal_tex_) || !glIsBuffer(gl_vbo_)) {
+            !glIsTexture(gl_index_tex_[1]) || !glIsTexture(gl_index_tex_[2]) ||
+            !glIsTexture(gl_pal_tex_) || !glIsBuffer(gl_vbo_)) {
             DestroyGlesResources(false);
             if (!TryInitGlesPaletteShader(renderer)) return false;
             SDL_RenderFlush(renderer);
@@ -440,6 +457,88 @@ bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int
         }
     }
 
+    GLint prev_prog = 0, prev_vbo = 0, prev_active = GL_TEXTURE0;
+    GLint prev_tex0 = 0, prev_tex1 = 0, prev_unpack = 4;
+    GLint prev_vp[4]{0, 0, 0, 0};
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
+    const GLboolean had_blend = glIsEnabled(GL_BLEND);
+    const GLboolean had_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean had_depth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean had_cull = glIsEnabled(GL_CULL_FACE);
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
+    if (upload_pixels) {
+        gl_index_slot_ = (gl_index_slot_ + 1) % 3;
+    }
+    const int slot = gl_index_slot_;
+    glBindTexture(GL_TEXTURE_2D, gl_index_tex_[slot]);
+    if (upload_pixels || gl_tex_w_[slot] != src_w || gl_tex_h_[slot] != src_h) {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        if (gl_tex_w_[slot] != src_w || gl_tex_h_[slot] != src_h) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, src_w, src_h, 0,
+                         GL_LUMINANCE, GL_UNSIGNED_BYTE, src_idx);
+            gl_tex_w_[slot] = src_w;
+            gl_tex_h_[slot] = src_h;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, src_w, src_h,
+                            GL_LUMINANCE, GL_UNSIGNED_BYTE, src_idx);
+        }
+    }
+
+    glActiveTexture(GL_TEXTURE1);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex1);
+    glBindTexture(GL_TEXTURE_2D, gl_pal_tex_);
+    if (upload_palette) {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, pal_rgba);
+    }
+
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glViewport(dst_rect.x, dst_h - dst_rect.y - dst_rect.h, dst_rect.w, dst_rect.h);
+
+    glUseProgram(gl_prog_);
+    glUniform1i(gl_loc_idx_, 0);
+    glUniform1i(gl_loc_pal_, 1);
+
+    GLint prev_en_pos = 0, prev_en_uv = 0;
+    glGetVertexAttribiv(static_cast<GLuint>(gl_loc_pos_), GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_en_pos);
+    glGetVertexAttribiv(static_cast<GLuint>(gl_loc_uv_), GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_en_uv);
+    glBindBuffer(GL_ARRAY_BUFFER, gl_vbo_);
+    glEnableVertexAttribArray(static_cast<GLuint>(gl_loc_pos_));
+    glEnableVertexAttribArray(static_cast<GLuint>(gl_loc_uv_));
+    glVertexAttribPointer(static_cast<GLuint>(gl_loc_pos_), 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                          reinterpret_cast<const void*>(0));
+    glVertexAttribPointer(static_cast<GLuint>(gl_loc_uv_), 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                          reinterpret_cast<const void*>(2 * sizeof(float)));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (!prev_en_pos) glDisableVertexAttribArray(static_cast<GLuint>(gl_loc_pos_));
+    if (!prev_en_uv)  glDisableVertexAttribArray(static_cast<GLuint>(gl_loc_uv_));
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    if (had_blend) glEnable(GL_BLEND);
+    if (had_scissor) glEnable(GL_SCISSOR_TEST);
+    if (had_depth) glEnable(GL_DEPTH_TEST);
+    if (had_cull) glEnable(GL_CULL_FACE);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex1));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
+    glActiveTexture(static_cast<GLenum>(prev_active));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_vbo));
+    glUseProgram(static_cast<GLuint>(prev_prog));
+    return true;
+}
+
+bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int dst_h) {
     const size_t px_count = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     const uint8_t* src_idx = nullptr;
 
@@ -483,96 +582,18 @@ bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int
         src_idx = indexed_fb_.data();
     }
 
-    GLint prev_prog = 0, prev_vbo = 0, prev_active = GL_TEXTURE0;
-    GLint prev_tex0 = 0, prev_tex1 = 0, prev_unpack = 4;
-    GLint prev_vp[4]{0, 0, 0, 0};
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
-    glGetIntegerv(GL_VIEWPORT, prev_vp);
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
-    const GLboolean had_blend = glIsEnabled(GL_BLEND);
-    const GLboolean had_scissor = glIsEnabled(GL_SCISSOR_TEST);
-    const GLboolean had_depth = glIsEnabled(GL_DEPTH_TEST);
-    const GLboolean had_cull = glIsEnabled(GL_CULL_FACE);
-
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
-    if (dirty_) {
-        gl_index_slot_ ^= 1;
-    }
-    const int slot = gl_index_slot_;
-    glBindTexture(GL_TEXTURE_2D, gl_index_tex_[slot]);
-    if (dirty_ || gl_tex_w_[slot] != width_ || gl_tex_h_[slot] != height_) {
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        if (gl_tex_w_[slot] != width_ || gl_tex_h_[slot] != height_) {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, width_, height_, 0,
-                         GL_LUMINANCE, GL_UNSIGNED_BYTE, src_idx);
-            gl_tex_w_[slot] = width_;
-            gl_tex_h_[slot] = height_;
-        } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width_, height_,
-                            GL_LUMINANCE, GL_UNSIGNED_BYTE, src_idx);
-        }
+    const bool ok = PresentBufferGles(renderer, width_, height_, src_idx, palette_rgba_.data(),
+                                      dirty_, palette_dirty_, dst_rect, dst_h);
+    if (ok) {
         dirty_ = false;
-    }
-
-    glActiveTexture(GL_TEXTURE1);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex1);
-    glBindTexture(GL_TEXTURE_2D, gl_pal_tex_);
-    if (palette_dirty_) {
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, palette_rgba_.data());
         palette_dirty_ = false;
     }
-
-    glDisable(GL_BLEND);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_CULL_FACE);
-    glViewport(dst_rect.x, dst_h - dst_rect.y - dst_rect.h, dst_rect.w, dst_rect.h);
-
-    glUseProgram(gl_prog_);
-    glUniform1i(gl_loc_idx_, 0);
-    glUniform1i(gl_loc_pal_, 1);
-
-    GLint prev_en_pos = 0, prev_en_uv = 0;
-    glGetVertexAttribiv(static_cast<GLuint>(gl_loc_pos_), GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_en_pos);
-    glGetVertexAttribiv(static_cast<GLuint>(gl_loc_uv_), GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_en_uv);
-    glBindBuffer(GL_ARRAY_BUFFER, gl_vbo_);
-    glEnableVertexAttribArray(static_cast<GLuint>(gl_loc_pos_));
-    glEnableVertexAttribArray(static_cast<GLuint>(gl_loc_uv_));
-    glVertexAttribPointer(static_cast<GLuint>(gl_loc_pos_), 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                          reinterpret_cast<const void*>(0));
-    glVertexAttribPointer(static_cast<GLuint>(gl_loc_uv_), 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                          reinterpret_cast<const void*>(2 * sizeof(float)));
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    if (!prev_en_pos) glDisableVertexAttribArray(static_cast<GLuint>(gl_loc_pos_));
-    if (!prev_en_uv)  glDisableVertexAttribArray(static_cast<GLuint>(gl_loc_uv_));
-
-    // Restore GL state cleanly so SDL2 renderer cache stays 100% consistent
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
-    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
-    if (had_blend) glEnable(GL_BLEND);
-    if (had_scissor) glEnable(GL_SCISSOR_TEST);
-    if (had_depth) glEnable(GL_DEPTH_TEST);
-    if (had_cull) glEnable(GL_CULL_FACE);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex1));
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
-    glActiveTexture(static_cast<GLenum>(prev_active));
-    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prev_vbo));
-    glUseProgram(static_cast<GLuint>(prev_prog));
-    return true;
+    return ok;
 }
 #endif
 
-void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
-    if (!renderer) return;
-
-    // Aspect-ratio-preserving 4:3 letterbox inside Android screen (exact match with MapWindowToGameCoords)
-    const float src_aspect = 4.0f / 3.0f; // Classic CRT 4:3 aspect for GP2
+SDL_Rect HALVideo::ComputeDstRect(VideoModeKind kind, int src_w, int src_h, int dst_w, int dst_h) {
+    const float src_aspect = 4.0f / 3.0f;
     const float dst_aspect = (dst_h > 0) ? (static_cast<float>(dst_w) / static_cast<float>(dst_h)) : src_aspect;
     SDL_Rect dst_rect{0, 0, dst_w, dst_h};
     if (dst_aspect > src_aspect) {
@@ -582,10 +603,7 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
         dst_rect.h = static_cast<int>(dst_w / src_aspect);
         dst_rect.y = (dst_h - dst_rect.h) / 2;
     }
-    // For 320x200 VGA Mode 13h in 3D race, snap to crisp integer pixel multiples when within CRT 4:3 bounds
-    // (e.g. 4x5 = 1280x1000 on 2400x1080 Realme C55 — razor-sharp uniform pixels, zero shimmer).
-    // Menu modes (640x480 VESA) keep the exact 4:3 rect for 1:1 touch-mouse alignment.
-    if (mode_kind_ == VideoModeKind::VgaMode13h && width_ == 320 && height_ == 200) {
+    if (kind == VideoModeKind::VgaMode13h && src_w == 320 && src_h == 200) {
         const int sx = dst_rect.w / 320;
         const int sy = dst_rect.h / 200;
         if (sx >= 1 && sy >= 1) {
@@ -600,6 +618,141 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
             }
         }
     }
+    return dst_rect;
+}
+
+void HALVideo::PublishAsyncFrame() {
+    // Lock-free 3-slot triple-buffer publish: picks a slot strictly distinct from both
+    // the last published slot and the slot currently read by the 2nd A75 Present/EGL thread!
+    const int last = latest_slot_.load(std::memory_order_acquire);
+    const int reading = reading_slot_.load(std::memory_order_acquire);
+    int next = 0;
+    while (next == last || next == reading) {
+        next = (next + 1) % 3;
+    }
+
+    PresentSlot& slot = present_ring_[next];
+    slot.mode_kind = mode_kind_;
+    slot.width = width_;
+    slot.height = height_;
+    slot.palette_rgba = palette_rgba_;
+
+    const size_t px_count = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+    if (slot.indexed.size() != px_count) {
+        slot.indexed.resize(px_count);
+    }
+
+    if (mode_kind_ == VideoModeKind::VgaMode12h) {
+        const uint32_t row_bytes = static_cast<uint32_t>(width_) / 8u;
+        for (int y = 0; y < height_; ++y) {
+            for (uint32_t bx = 0; bx < row_bytes; ++bx) {
+                uint32_t byte_idx = static_cast<uint32_t>(y) * row_bytes + bx;
+                uint8_t p0 = planes_[0][byte_idx];
+                uint8_t p1 = planes_[1][byte_idx];
+                uint8_t p2 = planes_[2][byte_idx];
+                uint8_t p3 = planes_[3][byte_idx];
+                uint8_t* out = &slot.indexed[static_cast<size_t>(y) * static_cast<size_t>(width_) + bx * 8u];
+                for (int bit = 7; bit >= 0; --bit) {
+                    out[7 - bit] = static_cast<uint8_t>(((p0 >> bit) & 1u) |
+                                                        (((p1 >> bit) & 1u) << 1) |
+                                                        (((p2 >> bit) & 1u) << 2) |
+                                                        (((p3 >> bit) & 1u) << 3));
+                }
+            }
+        }
+    } else if (mode_kind_ == VideoModeKind::Vesa640x480 || mode_kind_ == VideoModeKind::Vesa800x600) {
+        const uint64_t start_off = static_cast<uint64_t>(pan_y_) * static_cast<uint64_t>(width_) + pan_x_;
+        if (start_off <= vesa_lfb_.size() && px_count <= vesa_lfb_.size() - start_off) {
+            std::memcpy(slot.indexed.data(), vesa_lfb_.data() + start_off, px_count);
+        } else {
+            for (size_t i = 0; i < px_count; ++i) {
+                slot.indexed[i] = (start_off + i < vesa_lfb_.size())
+                                      ? vesa_lfb_[static_cast<size_t>(start_off + i)]
+                                      : 0u;
+            }
+        }
+    } else {
+        const size_t n = std::min(px_count, indexed_fb_.size());
+        if (n > 0) std::memcpy(slot.indexed.data(), indexed_fb_.data(), n);
+        if (n < px_count) std::memset(slot.indexed.data() + n, 0, px_count - n);
+    }
+
+    dirty_ = false;
+    palette_dirty_ = false;
+    latest_slot_.store(next, std::memory_order_release);
+    published_seq_.fetch_add(1u, std::memory_order_release);
+}
+
+void HALVideo::PresentBufferCpu(SDL_Renderer* renderer, VideoModeKind /*kind*/, int src_w, int src_h,
+                                const uint8_t* src_idx, const uint32_t* pal_rgba, const SDL_Rect& dst_rect) {
+    int tex_w = 0, tex_h = 0;
+    if (!texture_ || SDL_QueryTexture(texture_, nullptr, nullptr, &tex_w, &tex_h) != 0 ||
+        tex_w != src_w || tex_h != src_h) {
+        RebuildTexture(renderer, src_w, src_h);
+    }
+    if (!texture_) return;
+    const size_t px_count = static_cast<size_t>(src_w) * static_cast<size_t>(src_h);
+    if (rgba_fb_.size() != px_count) rgba_fb_.resize(px_count);
+    uint32_t* __restrict dst = rgba_fb_.data();
+    size_t i = 0;
+    for (; i + 4 <= px_count; i += 4) {
+        dst[i + 0] = pal_rgba[src_idx[i + 0]];
+        dst[i + 1] = pal_rgba[src_idx[i + 1]];
+        dst[i + 2] = pal_rgba[src_idx[i + 2]];
+        dst[i + 3] = pal_rgba[src_idx[i + 3]];
+    }
+    for (; i < px_count; ++i) {
+        dst[i] = pal_rgba[src_idx[i]];
+    }
+    if (SDL_UpdateTexture(texture_, nullptr, rgba_fb_.data(), src_w * 4) != 0) {
+        RebuildTexture(renderer, src_w, src_h);
+        if (texture_) {
+            SDL_UpdateTexture(texture_, nullptr, rgba_fb_.data(), src_w * 4);
+        }
+    }
+    if (texture_) {
+        SDL_RenderCopy(renderer, texture_, nullptr, &dst_rect);
+    }
+}
+
+bool HALVideo::PresentLatestAsync(SDL_Renderer* renderer, int dst_w, int dst_h) {
+    if (!renderer) return false;
+    const uint64_t seq = published_seq_.load(std::memory_order_acquire);
+    int slot_idx = latest_slot_.load(std::memory_order_acquire);
+    if (slot_idx < 0 || slot_idx >= 3) return false;
+
+    // Claim slot with release-acquire handshake so producer cannot pick it while we upload
+    reading_slot_.store(slot_idx, std::memory_order_seq_cst);
+    const int confirm_idx = latest_slot_.load(std::memory_order_seq_cst);
+    if (confirm_idx != slot_idx && confirm_idx >= 0 && confirm_idx < 3) {
+        slot_idx = confirm_idx;
+        reading_slot_.store(slot_idx, std::memory_order_seq_cst);
+    }
+
+    const PresentSlot& slot = present_ring_[slot_idx];
+    const SDL_Rect dst_rect = ComputeDstRect(slot.mode_kind, slot.width, slot.height, dst_w, dst_h);
+    const bool new_frame = (seq != presented_seq_);
+    (void)new_frame;
+
+    bool presented_gl = false;
+#ifdef __ANDROID__
+    presented_gl = PresentBufferGles(renderer, slot.width, slot.height,
+                                     slot.indexed.data(), slot.palette_rgba.data(),
+                                     new_frame, new_frame, dst_rect, dst_h);
+#endif
+    if (!presented_gl) {
+        PresentBufferCpu(renderer, slot.mode_kind, slot.width, slot.height,
+                         slot.indexed.data(), slot.palette_rgba.data(), dst_rect);
+    }
+
+    presented_seq_ = seq;
+    reading_slot_.store(-1, std::memory_order_release);
+    return true;
+}
+
+void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
+    if (!renderer) return;
+    const SDL_Rect dst_rect = ComputeDstRect(mode_kind_, width_, height_, dst_w, dst_h);
 
 #ifdef __ANDROID__
     // Fast-path: offload 8-bit indexed palette -> RGBA conversion directly to Mali-G52 / OpenGL ES 2.0 GPU!

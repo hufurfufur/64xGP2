@@ -1,6 +1,7 @@
 #pragma once
 
 #include "le_loader.h"
+#include "parallel_raster.h"
 #include "x86_cpu.h"
 #include "../hal/hal_interface.h"
 
@@ -36,6 +37,10 @@ public:
     const X86CPUState& cpu() const { return cpu_; }
     void SetLastFrameMs(uint32_t ms) { mirror_cache_.last_frame_ms = ms; }
     void RequestMirrorCacheReset() { mirror_cache_.reset_pending.store(true, std::memory_order_release); }
+    void SetParallelRasterEnabled(bool on) { parallel_raster_.SetEnabled(on); }
+    bool is_parallel_raster_enabled() const { return parallel_raster_.is_enabled(); }
+    int big_core_count() const { return parallel_raster_.big_core_count(); }
+    void Shutdown() { parallel_raster_.Shutdown(); }
 
     static RecompRuntime* Current() { return s_current_; }
 
@@ -71,6 +76,7 @@ private:
     X86CPUState cpu_;
     std::unordered_map<uint32_t, LiftedFn> lifted_funcs_;
     MirrorCache mirror_cache_;
+    ParallelRasterEngine parallel_raster_;
     static thread_local RecompRuntime* s_current_;
 };
 

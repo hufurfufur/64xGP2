@@ -1068,6 +1068,9 @@ void HALDosDpmi::HandleInt31(gp2::recomp::X86CPUState& cpu) {
 
             if (vec == 0x10) {
                 HandleInt10(rm, rm_es, rm_di);
+                cpu.vesa_bank_ptr = rm.vesa_bank_ptr;
+                cpu.vesa_bank_dirty = rm.vesa_bank_dirty;
+                cpu.vesa_bank_bytes = rm.vesa_bank_bytes;
             } else {
                 OnInterrupt(vec, rm);
             }
