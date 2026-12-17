@@ -39,6 +39,7 @@ public:
     // VGA memory & port I/O
     void WriteVgaMemory(uint32_t guest_addr, const uint8_t* guest_mem, uint32_t size);
     void WriteLfbMemory(uint32_t offset, uint32_t size);
+    void MarkDirty() { dirty_ = true; }
 
     void OutPort(uint16_t port, uint8_t val);
     uint8_t InPort(uint16_t port);
@@ -62,6 +63,26 @@ private:
     uint16_t pan_x_ = 0;
     uint16_t pan_y_ = 0;
     bool dirty_ = true;
+    bool palette_dirty_ = true;
+
+#ifdef __ANDROID__
+    bool TryInitGlesPaletteShader(SDL_Renderer* renderer);
+    void DestroyGlesResources(bool delete_gl_objects);
+    bool PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int dst_h);
+
+    bool gl_checked_ = false;
+    bool gl_ready_ = false;
+    uint32_t gl_prog_ = 0;
+    uint32_t gl_vbo_ = 0;
+    uint32_t gl_index_tex_ = 0;
+    uint32_t gl_pal_tex_ = 0;
+    int gl_tex_w_ = 0;
+    int gl_tex_h_ = 0;
+    int gl_loc_pos_ = -1;
+    int gl_loc_uv_ = -1;
+    int gl_loc_idx_ = -1;
+    int gl_loc_pal_ = -1;
+#endif
 
     // VGA registers
     uint8_t seq_index_ = 0;

@@ -484,9 +484,23 @@ void HALDosDpmi::HandleInt10(gp2::recomp::X86CPUState& cpu, uint16_t rm_es, uint
     uint8_t ah = cpu.reg8(4); // AH
     uint16_t ax = cpu.reg16(0);
 
+    auto update_vesa_bank_ptr = [&]() {
+        if (video_ &&
+            (video_->mode_kind() == VideoModeKind::Vesa640x480 ||
+             video_->mode_kind() == VideoModeKind::Vesa800x600)) {
+            uint32_t off = static_cast<uint32_t>(video_->vesa_bank()) * 65536u;
+            cpu.vesa_bank_ptr = (off + 65536u <= video_->vesa_lfb_size())
+                                    ? (video_->vesa_lfb_ptr() + off)
+                                    : nullptr;
+        } else {
+            cpu.vesa_bank_ptr = nullptr;
+        }
+    };
+
     if (ah == 0x00) {
         uint8_t mode = cpu.reg8(0) & 0x7Fu;
         if (video_) video_->SetMode(mode);
+        update_vesa_bank_ptr();
         cpu.write8(0x00000449u, mode);
         return;
     }
@@ -595,6 +609,7 @@ void HALDosDpmi::HandleInt10(gp2::recomp::X86CPUState& cpu, uint16_t rm_es, uint
     }
     if (ax == 0x4F02) {
         if (video_) video_->SetMode(cpu.reg16(3));
+        update_vesa_bank_ptr();
         cpu.write8(0x00000449u, static_cast<uint8_t>(cpu.reg16(3) & 0xFFu));
         cpu.set_reg16(0, 0x004Fu);
         return;
@@ -607,7 +622,14 @@ void HALDosDpmi::HandleInt10(gp2::recomp::X86CPUState& cpu, uint16_t rm_es, uint
     if (ax == 0x4F05) {
         if (video_) {
             if (cpu.reg8(7) == 0) { // BH=0 -> set bank & sync bank back to 0xA0000 for guest VRAM reads
+                if (cpu.vesa_bank_dirty && cpu.vesa_bank_bytes >= 200000u) {
+                    uint32_t flushed = cpu.vesa_bank_bytes;
+                    cpu.vesa_bank_dirty = false;
+                    cpu.vesa_bank_bytes = 0;
+                    if (cpu.hal) cpu.hal->OnVideoMemoryWrite(0xE0000000u, flushed);
+                }
                 video_->SetVesaBank(cpu.reg16(2));
+                update_vesa_bank_ptr();
                 video_->SyncVesaBankToGuest(cpu.mem, cpu.mem_size);
             } else if (cpu.reg8(7) == 1) { // BH=1 -> get bank
                 cpu.set_reg16(2, video_->vesa_bank());
@@ -1752,6 +1774,16 @@ void HALDosDpmi::OnStepTick(gp2::recomp::X86CPUState& cpu) {
 
 void HALDosDpmi::OnFrameTick(gp2::recomp::X86CPUState& cpu) {
     const auto now = std::chrono::steady_clock::now();
+    if (cpu.vesa_bank_dirty) {
+        uint32_t flushed = cpu.vesa_bank_bytes;
+        cpu.vesa_bank_dirty = false;
+        cpu.vesa_bank_bytes = 0;
+        if (cpu.hal) {
+            cpu.hal->OnVideoMemoryWrite(0xE0000000u, flushed);
+        } else if (video_) {
+            video_->MarkDirty();
+        }
+    }
     in_race_cached_ = IsInGp2RaceMode(cpu);
 
     // Track 3D Cockpit -> 2D ESC Menu -> Return to Cockpit transitions.

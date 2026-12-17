@@ -53,6 +53,11 @@ struct X86CPUState {
     uint8_t* vesa_lfb_ptr = nullptr;
     uint32_t vesa_lfb_size = 0;
 
+    // Direct zero-overhead pointer to active 64KB VESA bank in vesa_lfb_ptr (VESA 0x101/0x103)
+    uint8_t* vesa_bank_ptr = nullptr;
+    bool vesa_bank_dirty = false;
+    uint32_t vesa_bank_bytes = 0;
+
     bool halted = false;
     int exit_code = 0;
     uint64_t cycle_count = 0;
@@ -127,7 +132,13 @@ struct X86CPUState {
         if (__builtin_expect(addr < mem_size, 1)) {
             mem[addr] = v;
             if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
-                WriteVgaNotify(addr, 1);
+                if (__builtin_expect(vesa_bank_ptr != nullptr && addr < 0xB0000u, 1)) {
+                    vesa_bank_ptr[addr - 0xA0000u] = v;
+                    vesa_bank_dirty = true;
+                    vesa_bank_bytes += 1u;
+                } else {
+                    WriteVgaNotify(addr, 1);
+                }
             }
             return;
         }
@@ -137,7 +148,13 @@ struct X86CPUState {
         if (__builtin_expect(addr + 2 <= mem_size, 1)) {
             std::memcpy(&mem[addr], &v, 2);
             if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
-                WriteVgaNotify(addr, 2);
+                if (__builtin_expect(vesa_bank_ptr != nullptr && addr + 2u <= 0xB0000u, 1)) {
+                    std::memcpy(&vesa_bank_ptr[addr - 0xA0000u], &v, 2);
+                    vesa_bank_dirty = true;
+                    vesa_bank_bytes += 2u;
+                } else {
+                    WriteVgaNotify(addr, 2);
+                }
             }
             return;
         }
@@ -148,7 +165,13 @@ struct X86CPUState {
         if (__builtin_expect(addr + 4 <= mem_size, 1)) {
             std::memcpy(&mem[addr], &v, 4);
             if (__builtin_expect((addr - 0xA0000u) < 0x20000u, 0)) {
-                WriteVgaNotify(addr, 4);
+                if (__builtin_expect(vesa_bank_ptr != nullptr && addr + 4u <= 0xB0000u, 1)) {
+                    std::memcpy(&vesa_bank_ptr[addr - 0xA0000u], &v, 4);
+                    vesa_bank_dirty = true;
+                    vesa_bank_bytes += 4u;
+                } else {
+                    WriteVgaNotify(addr, 4);
+                }
             }
             return;
         }

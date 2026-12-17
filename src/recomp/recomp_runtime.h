@@ -43,6 +43,8 @@ private:
         static constexpr uint32_t kMaxMirrorBytes = 128u * 80u;
         uint32_t frame_ctr = 0;
         uint8_t capture_pending = 0; // 0=none, 1=Left, 2=Right
+        uint32_t smoke_px_frame = 0;
+        uint32_t prev_smoke_px_frame = 0;
         bool valid[2] = {false, false};
         uint32_t w[2] = {0, 0};
         uint32_t h[2] = {0, 0};
@@ -52,6 +54,8 @@ private:
         void Reset() {
             frame_ctr = 0;
             capture_pending = 0;
+            smoke_px_frame = 0;
+            prev_smoke_px_frame = 0;
             valid[0] = valid[1] = false;
             w[0] = w[1] = h[0] = h[1] = stride[0] = stride[1] = off[0] = off[1] = 0;
         }

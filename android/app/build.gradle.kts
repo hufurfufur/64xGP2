@@ -20,8 +20,8 @@ android {
 
         externalNativeBuild {
             cmake {
-                cFlags += listOf("-O3", "-march=armv8.1-a", "-fomit-frame-pointer", "-DNDEBUG")
-                cppFlags += listOf("-std=c++17", "-O3", "-march=armv8.1-a", "-fomit-frame-pointer", "-DNDEBUG")
+                cFlags += listOf("-O3", "-march=armv8-a+simd", "-fomit-frame-pointer", "-DNDEBUG")
+                cppFlags += listOf("-std=c++17", "-O3", "-march=armv8-a+simd", "-fomit-frame-pointer", "-DNDEBUG")
                 arguments += listOf("-DANDROID_STL=c++_shared", "-DCMAKE_BUILD_TYPE=Release")
             }
         }

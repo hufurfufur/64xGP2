@@ -5,11 +5,11 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(ANDROID)
-    # Guarantee full -O3 + ThinLTO Release optimization even under Gradle assembleDebug
-    set(CMAKE_C_FLAGS_DEBUG "-O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
-    set(CMAKE_CXX_FLAGS_DEBUG "-O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
-    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
-    set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
+    # Guarantee full -O3 + universal ARM64 NEON (-march=armv8-a+simd) Release optimization even under Gradle assembleDebug
+    set(CMAKE_C_FLAGS_DEBUG "-O3 -march=armv8-a+simd -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
+    set(CMAKE_CXX_FLAGS_DEBUG "-O3 -march=armv8-a+simd -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
+    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=armv8-a+simd -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
+    set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=armv8-a+simd -fomit-frame-pointer -DNDEBUG" CACHE STRING "" FORCE)
 endif()
 
 option(GP2_BUILD_TOOLS "Build offline static lifter CLI tool (gp2_lift)" OFF)
@@ -22,7 +22,7 @@ add_library(gp2_recomp_core STATIC
 )
 target_include_directories(gp2_recomp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(ANDROID)
-    target_compile_options(gp2_recomp_core PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -flto=thin -DNDEBUG)
+    target_compile_options(gp2_recomp_core PRIVATE -O3 -march=armv8-a+simd -fomit-frame-pointer -flto=thin -DNDEBUG)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(gp2_recomp_core PRIVATE -O3 -fomit-frame-pointer -DNDEBUG)
 endif()
@@ -39,7 +39,7 @@ if(ANDROID)
     set(SDL_TEST OFF CACHE BOOL "" FORCE)
     add_subdirectory(${SDL2_DIR} ${CMAKE_CURRENT_BINARY_DIR}/sdl2-build EXCLUDE_FROM_ALL)
     if(TARGET SDL2-static)
-        target_compile_options(SDL2-static PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -DNDEBUG)
+        target_compile_options(SDL2-static PRIVATE -O3 -march=armv8-a+simd -fomit-frame-pointer -DNDEBUG)
     endif()
 
     add_library(main SHARED
@@ -50,11 +50,12 @@ if(ANDROID)
         src/main.cpp
     )
     target_include_directories(main PRIVATE ${SDL2_DIR}/include)
-    target_compile_options(main PRIVATE -O3 -march=armv8.1-a -fomit-frame-pointer -flto=thin -DNDEBUG)
+    target_compile_options(main PRIVATE -O3 -march=armv8-a+simd -fomit-frame-pointer -flto=thin -DNDEBUG)
     target_link_options(main PRIVATE -flto=thin)
 
     find_library(ANDROID_LIB android)
     find_library(LOG_LIB log)
+    find_library(GLESV2_LIB GLESv2)
 
     target_link_libraries(main PRIVATE
         gp2_recomp_core
@@ -62,6 +63,7 @@ if(ANDROID)
         SDL2main
         ${ANDROID_LIB}
         ${LOG_LIB}
+        ${GLESV2_LIB}
     )
 elseif(NOT GP2_BUILD_TOOLS)
     find_package(SDL2 REQUIRED)
