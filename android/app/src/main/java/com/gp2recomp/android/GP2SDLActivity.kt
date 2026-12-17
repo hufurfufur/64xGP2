@@ -25,7 +25,13 @@ class GP2SDLActivity : SDLActivity() {
     companion object {
         const val EXTRA_BYOA_PATH = "byoa_path"
         const val EXTRA_SHOW_PERF_HUD = "show_perf_hud"
+        const val EXTRA_CAM_INCLUDE_TV = "cam_include_tv"
         private const val MIN_KEY_HOLD_MS = 115L
+        // Verified GP2.EXE XT scancodes (tested live, zero F1-F6 driving-aid conflict):
+        //   0x4D = Cockpit (Right Arrow), 0x49 = Onboard/T-Cam (Page Up),
+        //   0x51 = Chase 3rd-Person (Page Down), 0x4B = Trackside TV (Left Arrow)
+        private val CAM_CYCLE_DRIVING = intArrayOf(0x49, 0x49, 0x51, 0x4D)
+        private val CAM_CYCLE_ALL = intArrayOf(0x49, 0x49, 0x51, 0x4B, 0x4D)
     }
 
     private var steerLeft = false
@@ -39,9 +45,12 @@ class GP2SDLActivity : SDLActivity() {
     private var drivingControlsLayer: FrameLayout? = null
     private var pitDpadLayer: FrameLayout? = null
     private var btnPitToggle: Button? = null
+    private var btnCam: Button? = null
     private var btnPause: Button? = null
     private var txtPerfHud: TextView? = null
     private var showPerfHud = true
+    private var camIncludeTv = false
+    private var camCycleIdx = 0
     private var perfPollTick = 0
     private var currentRaceMode: Boolean? = null
     private var pitMenuMode = false
@@ -58,10 +67,12 @@ class GP2SDLActivity : SDLActivity() {
                 currentRaceMode = inRace
                 if (!inRace) {
                     pitMenuMode = false
+                    camCycleIdx = 0
                     clearDrivingControls()
                 }
                 raceOverlay?.visibility = if (inRace) View.VISIBLE else View.GONE
                 btnPitToggle?.visibility = if (inRace) View.VISIBLE else View.GONE
+                btnCam?.visibility = if (inRace) View.VISIBLE else View.GONE
                 btnPause?.visibility = if (inRace) View.VISIBLE else View.GONE
                 updateRaceSubOverlay()
             }
@@ -107,6 +118,7 @@ class GP2SDLActivity : SDLActivity() {
         gearDown: Boolean
     )
     external fun nativeSendKey(ascii: Int, scancode: Int)
+    external fun nativeSendCameraKey(scancode: Int)
     external fun nativeSetKeyState(ascii: Int, scancode: Int, pressed: Boolean)
     external fun nativeIsInRaceMode(): Boolean
     external fun nativeGetPerfOverlayText(): String
@@ -129,6 +141,8 @@ class GP2SDLActivity : SDLActivity() {
         }
         val byoaPath = intent?.getStringExtra(EXTRA_BYOA_PATH) ?: ""
         showPerfHud = intent?.getBooleanExtra(EXTRA_SHOW_PERF_HUD, true) ?: true
+        camIncludeTv = intent?.getBooleanExtra(EXTRA_CAM_INCLUDE_TV, false) ?: false
+        camCycleIdx = 0
         if (byoaPath.isNotEmpty()) {
             nativeSetByoaPath(byoaPath)
         }
@@ -359,13 +373,49 @@ class GP2SDLActivity : SDLActivity() {
 
         // Top-right HUD:
         //   - 2D Main Menu: ONLY ESC + ENTER (sade ana menü korunur)
-        //   - 3D Race / Practice: PAUSE (P / 0x19, >=115ms hold) + ESC + ENTER
+        //   - 3D Race / Practice: CAM (115ms raw camera cycle) + PAUSE (P / 0x19) + ESC + ENTER
+        val camBtn = Button(this).apply {
+            text = "CAM"
+            textSize = 12f
+            isAllCaps = false
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setTextColor(Color.WHITE)
+            background = makeBtnBg(false)
+            visibility = View.GONE
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.background = makeBtnBg(true)
+                        val seq = if (camIncludeTv) CAM_CYCLE_ALL else CAM_CYCLE_DRIVING
+                        val sc = seq[camCycleIdx % seq.size]
+                        camCycleIdx = (camCycleIdx + 1) % seq.size
+                        try {
+                            nativeSendCameraKey(sc)
+                        } catch (_: UnsatisfiedLinkError) {
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> true
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.background = makeBtnBg(false)
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        btnCam = camBtn
+
         val pauseBtn = makeTimedKeyBtn("PAUSE", 'p'.code, 0x19, 12f).apply {
             visibility = View.GONE
         }
         btnPause = pauseBtn
         val topActionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            addView(
+                camBtn,
+                LinearLayout.LayoutParams(dp(56), dp(40)).apply { rightMargin = dp(8) }
+            )
             addView(
                 pauseBtn,
                 LinearLayout.LayoutParams(dp(68), dp(40)).apply { rightMargin = dp(8) }

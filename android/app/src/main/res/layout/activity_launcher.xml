@@ -58,6 +58,49 @@
         android:textSize="13sp" />
 
     <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:gravity="center_vertical"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/lbl_cam_cycle"
+            android:textColor="#B0BEC5"
+            android:textSize="12sp" />
+
+        <RadioGroup
+            android:id="@+id/rgCamCycle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <RadioButton
+                android:id="@+id/rbCamDriving"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:buttonTint="#4FC3F7"
+                android:checked="true"
+                android:text="@string/opt_cam_driving"
+                android:textColor="#CFD8DC"
+                android:textSize="12sp" />
+
+            <RadioButton
+                android:id="@+id/rbCamAll"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:buttonTint="#4FC3F7"
+                android:text="@string/opt_cam_all"
+                android:textColor="#CFD8DC"
+                android:textSize="12sp" />
+        </RadioGroup>
+    </LinearLayout>
+
+    <LinearLayout
         android:id="@+id/crashLogBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

@@ -136,6 +136,15 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeSendKey(JNIEnv* /*env*/, jobject
 }
 
 JNIEXPORT void JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeSendCameraKey(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                              jint scancode) {
+    if (auto* eng = g_engine_ptr.load()) {
+        eng->OnCameraSwitched();
+        eng->hal().PushRawCameraKey(static_cast<uint8_t>(scancode));
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_gp2recomp_android_GP2SDLActivity_nativeSetKeyState(JNIEnv* /*env*/, jobject /*thiz*/,
                                                             jint ascii, jint scancode,
                                                             jboolean pressed) {

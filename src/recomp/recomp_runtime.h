@@ -4,6 +4,7 @@
 #include "x86_cpu.h"
 #include "../hal/hal_interface.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
@@ -34,6 +35,7 @@ public:
     X86CPUState& cpu() { return cpu_; }
     const X86CPUState& cpu() const { return cpu_; }
     void SetLastFrameMs(uint32_t ms) { mirror_cache_.last_frame_ms = ms; }
+    void RequestMirrorCacheReset() { mirror_cache_.reset_pending.store(true, std::memory_order_release); }
 
     static RecompRuntime* Current() { return s_current_; }
 
@@ -47,6 +49,7 @@ private:
         uint32_t smoke_px_frame = 0;
         uint32_t prev_smoke_px_frame = 0;
         uint32_t last_frame_ms = 0;
+        std::atomic<bool> reset_pending{false};
         bool valid[2] = {false, false};
         uint32_t w[2] = {0, 0};
         uint32_t h[2] = {0, 0};
@@ -58,6 +61,8 @@ private:
             capture_pending = 0;
             smoke_px_frame = 0;
             prev_smoke_px_frame = 0;
+            last_frame_ms = 0;
+            reset_pending.store(false, std::memory_order_relaxed);
             valid[0] = valid[1] = false;
             w[0] = w[1] = h[0] = h[1] = stride[0] = stride[1] = off[0] = off[1] = 0;
         }

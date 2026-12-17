@@ -39,6 +39,7 @@ public:
     gp2::byoa::BYOALoader& byoa() { return byoa_; }
     const gp2::recomp::LELoadedImage& image() const { return image_; }
     const gp2::recomp::RecompRuntime& runtime() const { return runtime_; }
+    void OnCameraSwitched() { runtime_.RequestMirrorCacheReset(); }
 
 private:
     bool initialized_ = false;

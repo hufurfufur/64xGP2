@@ -49,6 +49,7 @@ public:
     uint32_t ResolveSelectorBase(uint16_t selector) const override;
 
     void PushKey(uint8_t ascii, uint8_t scancode);
+    void PushRawCameraKey(uint8_t scancode);
     void SetKeyState(uint8_t ascii, uint8_t scancode, bool pressed);
     void SetDrivingControls(float steer, bool throttle, bool brake, bool gear_up, bool gear_down);
     bool IsInGp2RaceMode(const gp2::recomp::X86CPUState& cpu) const;

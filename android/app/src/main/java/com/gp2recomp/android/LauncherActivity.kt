@@ -10,6 +10,8 @@ import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,12 +23,16 @@ class LauncherActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "gp2_prefs"
         private const val KEY_SHOW_PERF_HUD = "show_perf_hud"
+        private const val KEY_CAM_INCLUDE_TV = "cam_include_tv"
     }
 
     private lateinit var txtStatus: TextView
     private lateinit var btnSelectFolder: Button
     private lateinit var btnLaunchGame: Button
     private lateinit var chkPerfHud: CheckBox
+    private lateinit var rgCamCycle: RadioGroup
+    private lateinit var rbCamDriving: RadioButton
+    private lateinit var rbCamAll: RadioButton
     private lateinit var crashLogBar: LinearLayout
     private lateinit var btnShareCrashLog: Button
     private lateinit var btnClearCrashLog: Button
@@ -72,6 +78,9 @@ class LauncherActivity : AppCompatActivity() {
         btnSelectFolder = findViewById(R.id.btnSelectFolder)
         btnLaunchGame = findViewById(R.id.btnLaunchGame)
         chkPerfHud = findViewById(R.id.chkPerfHud)
+        rgCamCycle = findViewById(R.id.rgCamCycle)
+        rbCamDriving = findViewById(R.id.rbCamDriving)
+        rbCamAll = findViewById(R.id.rbCamAll)
         crashLogBar = findViewById(R.id.crashLogBar)
         btnShareCrashLog = findViewById(R.id.btnShareCrashLog)
         btnClearCrashLog = findViewById(R.id.btnClearCrashLog)
@@ -80,6 +89,11 @@ class LauncherActivity : AppCompatActivity() {
         chkPerfHud.isChecked = prefs.getBoolean(KEY_SHOW_PERF_HUD, true)
         chkPerfHud.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit().putBoolean(KEY_SHOW_PERF_HUD, isChecked).apply()
+        }
+        val includeTv = prefs.getBoolean(KEY_CAM_INCLUDE_TV, false)
+        if (includeTv) rbCamAll.isChecked = true else rbCamDriving.isChecked = true
+        rgCamCycle.setOnCheckedChangeListener { _, checkedId ->
+            prefs.edit().putBoolean(KEY_CAM_INCLUDE_TV, checkedId == R.id.rbCamAll).apply()
         }
 
         val existing = SafAssetCopier.checkExistingInternal(this)
@@ -108,6 +122,7 @@ class LauncherActivity : AppCompatActivity() {
             val intent = Intent(this, GP2SDLActivity::class.java).apply {
                 putExtra(GP2SDLActivity.EXTRA_BYOA_PATH, verifiedByoaPath)
                 putExtra(GP2SDLActivity.EXTRA_SHOW_PERF_HUD, chkPerfHud.isChecked)
+                putExtra(GP2SDLActivity.EXTRA_CAM_INCLUDE_TV, rbCamAll.isChecked)
             }
             startActivity(intent)
         }

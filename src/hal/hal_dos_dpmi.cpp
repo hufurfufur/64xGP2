@@ -120,9 +120,10 @@ void HALDosDpmi::Shutdown() {
 
 bool HALDosDpmi::NeedsMinHoldScancode(uint8_t sc) {
     // GP2 polls the keyboard at ~16 Hz (~62.5 ms). Hold D-Pad (Up/Down/Left/Right),
-    // ENTER (0x1C), BACK/ESC (0x01), PAUSE/'P' (0x19), SPACE (0x39), and cockpit pit-LCD
-    // mirror keys for >= 115 ms when triggered via SetKeyState so short taps are never missed.
+    // camera navigation keys (Home/End/PgUp/PgDn/Ins/Del), ENTER (0x1C), BACK/ESC (0x01),
+    // PAUSE/'P' (0x19), SPACE (0x39), and cockpit pit-LCD keys for >= 115 ms so short taps never drop.
     return sc == 0x48u || sc == 0x50u || sc == 0x4Bu || sc == 0x4Du ||
+           sc == 0x47u || sc == 0x4Fu || sc == 0x49u || sc == 0x51u || sc == 0x52u || sc == 0x53u ||
            sc == 0x1Cu || sc == 0x01u || sc == 0x19u || sc == 0x39u ||
            sc == 0x1Eu || sc == 0x2Cu || sc == 0x33u || sc == 0x34u;
 }
@@ -130,6 +131,28 @@ bool HALDosDpmi::NeedsMinHoldScancode(uint8_t sc) {
 void HALDosDpmi::PushKey(uint8_t ascii, uint8_t scancode) {
     SetKeyState(ascii, scancode, true);
     SetKeyState(0, scancode, false);
+}
+
+void HALDosDpmi::PushRawCameraKey(uint8_t scancode) {
+    // Send pure XT camera scancode (0x4D Cockpit, 0x49 Onboard/T-Cam, 0x51 Chase, 0x4B Trackside TV)
+    // held for >= 115 ms WITHOUT triggering Pit-LCD steering/gas mirroring or menu latches.
+    constexpr auto kMinCamKeyHold = std::chrono::milliseconds(115);
+    const auto now = std::chrono::steady_clock::now();
+    const uint8_t sc = static_cast<uint8_t>(scancode & 0x7Fu);
+    if (sc == 0) return;
+
+    std::lock_guard<std::mutex> lk(input_mutex_);
+    auto& hold = key_holds_[sc];
+    hold.physical_down = false;
+    hold.min_release_time = now + kMinCamKeyHold;
+    if (!hold.virtual_down) {
+        hold.virtual_down = true;
+        kbd_scancode_queue_.push_back(sc);
+        key_state_queue_.push_back(PendingKeyState{sc, true, false});
+        kbd_last_scancode_ = sc;
+        has_pending_keys_.store(true, std::memory_order_release);
+    }
+    has_deferred_releases_.store(true, std::memory_order_release);
 }
 
 void HALDosDpmi::SetKeyState(uint8_t ascii, uint8_t scancode, bool pressed) {

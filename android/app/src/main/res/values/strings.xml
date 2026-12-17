@@ -8,4 +8,7 @@
     <string name="btn_share_crash">Son çökme kaydını kopyala / paylaş</string>
     <string name="btn_clear_crash">Sil</string>
     <string name="chk_perf_hud">Üst-sol performans bilgisini göster (FPS | GL | Çekirdek)</string>
+    <string name="lbl_cam_cycle">Kamera Döngüsü:</string>
+    <string name="opt_cam_driving">Sadece Sürüş Kameraları</string>
+    <string name="opt_cam_all">Tüm Kameralar (TV dahil)</string>
 </resources>
