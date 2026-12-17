@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="72dp"
+    android:height="36dp"
+    android:viewportWidth="96"
+    android:viewportHeight="48">
+    <!-- Compact dark carbon header badge matching adaptive icon -->
+    <path
+        android:fillColor="#12141A"
+        android:pathData="M6,2 H90 C92.2,2 94,3.8 94,6 V42 C94,44.2 92.2,46 90,46 H6 C3.8,46 2,44.2 2,42 V6 C2,3.8 3.8,2 6,2 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2A3140"
+        android:strokeWidth="1.2"
+        android:pathData="M6,2 H90 C92.2,2 94,3.8 94,6 V42 C94,44.2 92.2,46 90,46 H6 C3.8,46 2,44.2 2,42 V6 C2,3.8 3.8,2 6,2 Z" />
+
+    <!-- G -->
+    <path
+        android:fillColor="#F5F7FA"
+        android:pathData="
+            M18.5,8.0 L37.5,8.0 L36.3,13.5 L23.2,13.5 L19.6,29.5 L28.6,29.5 L29.7,24.5
+            L24.8,24.5 L25.9,19.5 L36.0,19.5 L32.6,35.0 L13.0,35.0 L17.6,14.0
+            C18.0,11.2 18.2,9.4 18.5,8.0 Z" />
+    <!-- P -->
+    <path
+        android:fillColor="#F5F7FA"
+        android:fillType="evenOdd"
+        android:pathData="
+            M40.8,8.0 L57.8,8.0 C60.2,8.0 61.5,9.5 61.0,12.2 L58.8,22.2
+            C58.2,24.9 56.2,26.2 53.6,26.2 L43.0,26.2 L41.0,35.0 L35.0,35.0 L40.8,8.0 Z
+            M45.7,13.4 L44.1,20.8 L52.3,20.8 L53.9,13.4 L45.7,13.4 Z" />
+    <!-- 2 -->
+    <path
+        android:fillColor="#F5F7FA"
+        android:pathData="
+            M64.5,8.0 L80.8,8.0 C82.8,8.0 83.8,9.4 83.3,11.8 L81.4,20.6
+            C80.9,23.0 79.3,24.2 77.0,24.2 L67.2,24.2 L66.0,29.6 L79.8,29.6 L78.6,35.0
+            L58.8,35.0 L61.8,21.4 C62.3,19.4 63.7,18.8 66.0,18.8 L75.8,18.8 L77.0,13.4
+            L63.3,13.4 L64.5,8.0 Z" />
+
+    <!-- Red racing stripe -->
+    <path
+        android:fillColor="#D92626"
+        android:pathData="M13.0,38.8 L79.5,38.8 L78.2,42.0 L11.8,42.0 Z" />
+</vector>

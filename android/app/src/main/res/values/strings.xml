@@ -1,14 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">GP2 Recomp (ARM64)</string>
-    <string name="byoa_title">Grand Prix 2 — Bring Your Own Assets (BYOA)</string>
+    <string name="app_name">64xGP2</string>
+    <string name="launcher_subtitle">Bring Your Own Assets (BYOA) · v0.5.0</string>
     <string name="byoa_desc">This native ARM64 port contains zero copyrighted game assets. Select the folder on your device containing your original MS-DOS Grand Prix 2 files (GP2.EXE, CIRCUITS, GAMEJAMS, SOUND, BITMAPS).</string>
     <string name="btn_select_folder">Select Grand Prix 2 Folder (SAF)</string>
-    <string name="btn_launch_game">Launch Grand Prix 2</string>
-    <string name="btn_share_crash">Son çökme kaydını kopyala / paylaş</string>
-    <string name="btn_clear_crash">Sil</string>
-    <string name="chk_perf_hud">Üst-sol performans bilgisini göster (FPS | GL | Çekirdek)</string>
-    <string name="lbl_cam_cycle">Kamera Döngüsü:</string>
-    <string name="opt_cam_driving">Sadece Sürüş Kameraları</string>
-    <string name="opt_cam_all">Tüm Kameralar (TV dahil)</string>
+    <string name="btn_launch_game">Launch 64xGP2</string>
+    <string name="btn_share_crash">Copy / Share Last Crash Log</string>
+    <string name="btn_clear_crash">Clear</string>
+    <string name="chk_perf_hud">Show top-left performance HUD (FPS | GL | Core)</string>
+    <string name="lbl_cam_cycle">Camera Cycle:</string>
+    <string name="opt_cam_driving">Driving Cameras Only</string>
+    <string name="opt_cam_all">All Cameras (incl. TV)</string>
+    <string name="lang_toggle_to_tr">TR / EN</string>
+    <string name="lang_toggle_to_en">TR / EN</string>
+    <string name="status_waiting">Waiting for Grand Prix 2 folder selection...</string>
+    <string name="status_scanning">Scanning and importing BYOA Grand Prix 2 files...</string>
+    <string name="status_no_cached">No cached BYOA assets found yet.</string>
+    <string name="status_cached_ready">Cached BYOA assets ready at:\n%1$s</string>
+    <string name="status_saf_open_failed">Failed to open SAF folder URI.</string>
+    <string name="status_synced_progress">Synced %1$d files...</string>
+    <string name="status_report_folder">BYOA Folder: %1$s</string>
+    <string name="status_report_synced">Synced files: %1$d</string>
+    <string name="status_item_ok">OK</string>
+    <string name="status_item_missing">MISSING</string>
+    <string name="status_report_missing">Missing required items: %1$s</string>
+    <string name="status_report_ready">Ready to launch!</string>
+    <string name="toast_crash_cleared">Crash log cleared</string>
+    <string name="toast_crash_copied">Crash log copied to clipboard</string>
+    <string name="share_crash_subject">64xGP2 Crash Log</string>
+    <string name="share_crash_chooser">Share crash log</string>
 </resources>

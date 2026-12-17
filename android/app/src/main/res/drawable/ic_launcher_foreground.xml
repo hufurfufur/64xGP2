@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!--
+        Original geometric bold italic "GP2" emblem cleanly centered inside the
+        66dp circular adaptive-icon safe zone (with breathing room on all masks).
+        Zero copyrighted assets.
+    -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.80"
+        android:scaleY="0.80"
+        android:translateX="-1.5"
+        android:translateY="0.5">
+
+        <!-- Letter 'G' -->
+        <path
+            android:fillColor="#F5F7FA"
+            android:pathData="
+                M26.5,37.0 L45.5,37.0 L44.3,42.5 L31.2,42.5 L27.6,58.5 L36.6,58.5 L37.7,53.5
+                L32.8,53.5 L33.9,48.5 L44.0,48.5 L40.6,64.0 L21.0,64.0 L25.6,43.0
+                C26.0,40.2 26.2,38.4 26.5,37.0 Z" />
+
+        <!-- Letter 'P' -->
+        <path
+            android:fillColor="#F5F7FA"
+            android:fillType="evenOdd"
+            android:pathData="
+                M48.8,37.0 L65.8,37.0 C68.2,37.0 69.5,38.5 69.0,41.2 L66.8,51.2
+                C66.2,53.9 64.2,55.2 61.6,55.2 L51.0,55.2 L49.0,64.0 L43.0,64.0 L48.8,37.0 Z
+                M53.7,42.4 L52.1,49.8 L60.3,49.8 L61.9,42.4 L53.7,42.4 Z" />
+
+        <!-- Digit '2' -->
+        <path
+            android:fillColor="#F5F7FA"
+            android:pathData="
+                M72.5,37.0 L88.8,37.0 C90.8,37.0 91.8,38.4 91.3,40.8 L89.4,49.6
+                C88.9,52.0 87.3,53.2 85.0,53.2 L75.2,53.2 L74.0,58.6 L87.8,58.6 L86.6,64.0
+                L66.8,64.0 L69.8,50.4 C70.3,48.4 71.7,47.8 74.0,47.8 L83.8,47.8 L85.0,42.4
+                L71.3,42.4 L72.5,37.0 Z" />
+
+        <!-- Dynamic thin crimson racing stripe directly underneath GP2 -->
+        <path
+            android:fillColor="#D92626"
+            android:pathData="M21.0,69.5 L87.5,69.5 L85.8,73.5 L19.2,73.5 Z" />
+        <path
+            android:fillColor="#F24444"
+            android:pathData="M21.0,69.5 L39.0,69.5 L38.1,71.2 L20.1,71.2 Z" />
+    </group>
+</vector>

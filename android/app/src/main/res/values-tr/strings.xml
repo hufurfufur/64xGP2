@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">64xGP2</string>
+    <string name="launcher_subtitle">Kendi Oyun Dosyalarınla Çalıştır (BYOA) · v0.5.0</string>
+    <string name="byoa_desc">Bu yerel ARM64 sürümü hiçbir telifli oyun dosyası içermez. Cihazında orijinal MS-DOS Grand Prix 2 dosyalarının (GP2.EXE, CIRCUITS, GAMEJAMS, SOUND, BITMAPS) bulunduğu klasörü seç.</string>
+    <string name="btn_select_folder">Grand Prix 2 Klasörünü Seç (SAF)</string>
+    <string name="btn_launch_game">64xGP2\'yi Başlat</string>
+    <string name="btn_share_crash">Son çökme kaydını kopyala / paylaş</string>
+    <string name="btn_clear_crash">Sil</string>
+    <string name="chk_perf_hud">Üst-sol performans bilgisini göster (FPS | GL | Çekirdek)</string>
+    <string name="lbl_cam_cycle">Kamera Döngüsü:</string>
+    <string name="opt_cam_driving">Sadece Sürüş Kameraları</string>
+    <string name="opt_cam_all">Tüm Kameralar (TV dahil)</string>
+    <string name="lang_toggle_to_tr">TR / EN</string>
+    <string name="lang_toggle_to_en">TR / EN</string>
+    <string name="status_waiting">Grand Prix 2 klasör seçimi bekleniyor...</string>
+    <string name="status_scanning">Grand Prix 2 dosyaları taranıyor ve kopyalanıyor...</string>
+    <string name="status_no_cached">Henüz önbelleğe alınmış oyun dosyası bulunamadı.</string>
+    <string name="status_cached_ready">Oyun dosyaları hazır:\n%1$s</string>
+    <string name="status_saf_open_failed">Seçilen klasör açılamadı.</string>
+    <string name="status_synced_progress">%1$d dosya kopyalandı...</string>
+    <string name="status_report_folder">Oyun Klasörü: %1$s</string>
+    <string name="status_report_synced">Kopyalanan dosya: %1$d</string>
+    <string name="status_item_ok">TAMAM</string>
+    <string name="status_item_missing">EKSİK</string>
+    <string name="status_report_missing">Eksik zorunlu dosyalar: %1$s</string>
+    <string name="status_report_ready">Başlatmaya hazır!</string>
+    <string name="toast_crash_cleared">Çökme kaydı temizlendi</string>
+    <string name="toast_crash_copied">Çökme kaydı panoya kopyalandı</string>
+    <string name="share_crash_subject">64xGP2 Çökme Kaydı</string>
+    <string name="share_crash_chooser">Çökme kaydını paylaş</string>
+</resources>

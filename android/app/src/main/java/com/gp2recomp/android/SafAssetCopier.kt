@@ -21,7 +21,7 @@ object SafAssetCopier {
         onProgress: (String) -> Unit
     ): ByoaCheckResult {
         val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
-            ?: return ByoaCheckResult(false, "", "Failed to open SAF folder URI.")
+            ?: return ByoaCheckResult(false, "", context.getString(R.string.status_saf_open_failed))
 
         val targetDir = File(context.filesDir, "byoa_assets")
         if (!targetDir.exists()) {
@@ -58,7 +58,7 @@ object SafAssetCopier {
                     }
                     copiedFiles++
                     if (copiedFiles % 20 == 0) {
-                        onProgress("Synced $copiedFiles files...")
+                        onProgress(context.getString(R.string.status_synced_progress, copiedFiles))
                     }
                 }
             }
@@ -69,17 +69,19 @@ object SafAssetCopier {
         val missing = requiredDirs.filter { it !in foundDirs }.toMutableList()
         if (!hasGp2Exe) missing.add(0, "GP2.EXE")
 
+        val okLabel = context.getString(R.string.status_item_ok)
+        val missingLabel = context.getString(R.string.status_item_missing)
         val report = buildString {
-            appendLine("BYOA Folder: ${targetDir.absolutePath}")
-            appendLine("Synced files: $copiedFiles")
-            appendLine("GP2.EXE: ${if (hasGp2Exe) "OK" else "MISSING"}")
+            appendLine(context.getString(R.string.status_report_folder, targetDir.absolutePath))
+            appendLine(context.getString(R.string.status_report_synced, copiedFiles))
+            appendLine("GP2.EXE: ${if (hasGp2Exe) okLabel else missingLabel}")
             for (d in requiredDirs) {
-                appendLine("${d.uppercase()}/: ${if (d in foundDirs) "OK" else "MISSING"}")
+                appendLine("${d.uppercase()}/: ${if (d in foundDirs) okLabel else missingLabel}")
             }
             if (missing.isNotEmpty()) {
-                appendLine("\nMissing required items: ${missing.joinToString(", ")}")
+                appendLine("\n" + context.getString(R.string.status_report_missing, missing.joinToString(", ")))
             } else {
-                appendLine("\nReady to launch!")
+                appendLine("\n" + context.getString(R.string.status_report_ready))
             }
         }
 
@@ -93,7 +95,7 @@ object SafAssetCopier {
     fun checkExistingInternal(context: Context): ByoaCheckResult {
         val targetDir = File(context.filesDir, "byoa_assets")
         if (!targetDir.exists()) {
-            return ByoaCheckResult(false, "", "No cached BYOA assets found yet.")
+            return ByoaCheckResult(false, "", context.getString(R.string.status_no_cached))
         }
         val names = targetDir.listFiles()?.map { it.name.lowercase() }?.toSet() ?: emptySet()
         val hasExe = "gp2.exe" in names
@@ -102,9 +104,9 @@ object SafAssetCopier {
             valid = hasExe && hasDirs,
             localPath = targetDir.absolutePath,
             report = if (hasExe && hasDirs) {
-                "Cached BYOA assets ready at:\n${targetDir.absolutePath}"
+                context.getString(R.string.status_cached_ready, targetDir.absolutePath)
             } else {
-                "Waiting for Grand Prix 2 folder selection..."
+                context.getString(R.string.status_waiting)
             }
         )
     }
