@@ -1,6 +1,7 @@
 package com.gp2recomp.android
 
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -16,12 +17,14 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.TextView
 import org.libsdl.app.SDLActivity
 
 class GP2SDLActivity : SDLActivity() {
 
     companion object {
         const val EXTRA_BYOA_PATH = "byoa_path"
+        const val EXTRA_SHOW_PERF_HUD = "show_perf_hud"
         private const val MIN_KEY_HOLD_MS = 115L
     }
 
@@ -37,6 +40,9 @@ class GP2SDLActivity : SDLActivity() {
     private var pitDpadLayer: FrameLayout? = null
     private var btnPitToggle: Button? = null
     private var btnPause: Button? = null
+    private var txtPerfHud: TextView? = null
+    private var showPerfHud = true
+    private var perfPollTick = 0
     private var currentRaceMode: Boolean? = null
     private var pitMenuMode = false
 
@@ -58,6 +64,16 @@ class GP2SDLActivity : SDLActivity() {
                 btnPitToggle?.visibility = if (inRace) View.VISIBLE else View.GONE
                 btnPause?.visibility = if (inRace) View.VISIBLE else View.GONE
                 updateRaceSubOverlay()
+            }
+            if (showPerfHud && (perfPollTick++ % 3 == 0)) {
+                val hudText = try {
+                    nativeGetPerfOverlayText()
+                } catch (_: UnsatisfiedLinkError) {
+                    ""
+                }
+                if (hudText.isNotEmpty()) {
+                    txtPerfHud?.text = hudText
+                }
             }
             uiHandler.postDelayed(this, 150L)
         }
@@ -93,6 +109,7 @@ class GP2SDLActivity : SDLActivity() {
     external fun nativeSendKey(ascii: Int, scancode: Int)
     external fun nativeSetKeyState(ascii: Int, scancode: Int, pressed: Boolean)
     external fun nativeIsInRaceMode(): Boolean
+    external fun nativeGetPerfOverlayText(): String
 
     override fun getLibraries(): Array<String> {
         return arrayOf("main")
@@ -111,6 +128,7 @@ class GP2SDLActivity : SDLActivity() {
         } catch (_: UnsatisfiedLinkError) {
         }
         val byoaPath = intent?.getStringExtra(EXTRA_BYOA_PATH) ?: ""
+        showPerfHud = intent?.getBooleanExtra(EXTRA_SHOW_PERF_HUD, true) ?: true
         if (byoaPath.isNotEmpty()) {
             nativeSetByoaPath(byoaPath)
         }
@@ -286,10 +304,36 @@ class GP2SDLActivity : SDLActivity() {
 
         // ============================================================
         // 1) TOP BAR:
+        //    - Top-left: compact non-interactive diagnostic pill (FPS | GL/CPU | C<core> | <ms>ms)
         //    - 2D Main Menu: ONLY top-right ESC + ENTER (no D-Pad; 1:1 touch mouse intact)
-        //    - 3D Race / Practice: Top-center PIT / MENU toggle + top-right ESC + ENTER
+        //    - 3D Race / Practice: Top-center PIT / MENU toggle + top-right PAUSE + ESC + ENTER
         // ============================================================
         val topActionLayer = FrameLayout(this)
+
+        val perfLabel = TextView(this).apply {
+            text = "-- FPS | INIT"
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.argb(230, 224, 247, 250))
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+            isClickable = false
+            isFocusable = false
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(6).toFloat()
+                setColor(Color.argb(135, 11, 16, 24))
+            }
+            visibility = if (showPerfHud) View.VISIBLE else View.GONE
+        }
+        txtPerfHud = perfLabel
+        topActionLayer.addView(
+            perfLabel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply { setMargins(dp(10), dp(10), 0, 0) }
+        )
 
         // Top-center PIT / MENU toggle button (visible ONLY in 3D Race / Practice)
         val pitBtn = Button(this).apply {

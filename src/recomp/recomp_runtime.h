@@ -33,6 +33,7 @@ public:
 
     X86CPUState& cpu() { return cpu_; }
     const X86CPUState& cpu() const { return cpu_; }
+    void SetLastFrameMs(uint32_t ms) { mirror_cache_.last_frame_ms = ms; }
 
     static RecompRuntime* Current() { return s_current_; }
 
@@ -45,6 +46,7 @@ private:
         uint8_t capture_pending = 0; // 0=none, 1=Left, 2=Right
         uint32_t smoke_px_frame = 0;
         uint32_t prev_smoke_px_frame = 0;
+        uint32_t last_frame_ms = 0;
         bool valid[2] = {false, false};
         uint32_t w[2] = {0, 0};
         uint32_t h[2] = {0, 0};

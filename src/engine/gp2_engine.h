@@ -8,6 +8,8 @@
 #include "../recomp/recomp_runtime.h"
 
 #include <SDL.h>
+#include <atomic>
+#include <chrono>
 #include <string>
 
 namespace gp2::engine {
@@ -27,6 +29,8 @@ public:
 
     bool is_running() const { return initialized_ && !runtime_.cpu().halted; }
     bool is_in_race_mode() const;
+    float measured_fps() const { return measured_fps_.load(std::memory_order_relaxed); }
+    uint32_t measured_frame_ms() const { return measured_frame_ms_.load(std::memory_order_relaxed); }
 
     gp2::hal::HALDosDpmi& hal() { return hal_; }
     gp2::hal::HALVideo& video() { return video_; }
@@ -39,6 +43,11 @@ public:
 private:
     bool initialized_ = false;
     bool seen_menu_mode_ = false;
+    uint64_t last_rendered_frames_ = 0;
+    std::chrono::steady_clock::time_point last_present_time_{};
+    std::chrono::steady_clock::time_point last_fps_sample_time_{};
+    std::atomic<float> measured_fps_{0.0f};
+    std::atomic<uint32_t> measured_frame_ms_{0};
     EngineConfig config_;
     gp2::byoa::BYOALoader byoa_;
     gp2::recomp::LELoadedImage image_;

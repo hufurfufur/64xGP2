@@ -7,4 +7,5 @@
     <string name="btn_launch_game">Launch Grand Prix 2</string>
     <string name="btn_share_crash">Son çökme kaydını kopyala / paylaş</string>
     <string name="btn_clear_crash">Sil</string>
+    <string name="chk_perf_hud">Üst-sol performans bilgisini göster (FPS | GL | Çekirdek)</string>
 </resources>

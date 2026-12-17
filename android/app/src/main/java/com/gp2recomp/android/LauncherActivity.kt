@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -17,9 +18,15 @@ import kotlin.concurrent.thread
 
 class LauncherActivity : AppCompatActivity() {
 
+    companion object {
+        private const val PREFS_NAME = "gp2_prefs"
+        private const val KEY_SHOW_PERF_HUD = "show_perf_hud"
+    }
+
     private lateinit var txtStatus: TextView
     private lateinit var btnSelectFolder: Button
     private lateinit var btnLaunchGame: Button
+    private lateinit var chkPerfHud: CheckBox
     private lateinit var crashLogBar: LinearLayout
     private lateinit var btnShareCrashLog: Button
     private lateinit var btnClearCrashLog: Button
@@ -64,9 +71,16 @@ class LauncherActivity : AppCompatActivity() {
         txtStatus = findViewById(R.id.txtStatus)
         btnSelectFolder = findViewById(R.id.btnSelectFolder)
         btnLaunchGame = findViewById(R.id.btnLaunchGame)
+        chkPerfHud = findViewById(R.id.chkPerfHud)
         crashLogBar = findViewById(R.id.crashLogBar)
         btnShareCrashLog = findViewById(R.id.btnShareCrashLog)
         btnClearCrashLog = findViewById(R.id.btnClearCrashLog)
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        chkPerfHud.isChecked = prefs.getBoolean(KEY_SHOW_PERF_HUD, true)
+        chkPerfHud.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_SHOW_PERF_HUD, isChecked).apply()
+        }
 
         val existing = SafAssetCopier.checkExistingInternal(this)
         txtStatus.text = existing.report
@@ -93,6 +107,7 @@ class LauncherActivity : AppCompatActivity() {
             if (verifiedByoaPath.isEmpty()) return@setOnClickListener
             val intent = Intent(this, GP2SDLActivity::class.java).apply {
                 putExtra(GP2SDLActivity.EXTRA_BYOA_PATH, verifiedByoaPath)
+                putExtra(GP2SDLActivity.EXTRA_SHOW_PERF_HUD, chkPerfHud.isChecked)
             }
             startActivity(intent)
         }

@@ -40,6 +40,7 @@ public:
     void WriteVgaMemory(uint32_t guest_addr, const uint8_t* guest_mem, uint32_t size);
     void WriteLfbMemory(uint32_t offset, uint32_t size);
     void MarkDirty() { dirty_ = true; }
+    bool is_dirty() const { return dirty_; }
 
     void OutPort(uint16_t port, uint8_t val);
     uint8_t InPort(uint16_t port);
@@ -55,6 +56,14 @@ public:
         return gl_ready_;
 #else
         return false;
+#endif
+    }
+
+    const char* gles_status_tag() const {
+#ifdef __ANDROID__
+        return gl_status_tag_;
+#else
+        return "CPU";
 #endif
     }
 
@@ -90,14 +99,17 @@ private:
     bool gl_ready_ = false;
     uint32_t gl_prog_ = 0;
     uint32_t gl_vbo_ = 0;
-    uint32_t gl_index_tex_ = 0;
+    uint32_t gl_index_tex_[2] = {0, 0};
+    int gl_index_slot_ = 0;
     uint32_t gl_pal_tex_ = 0;
-    int gl_tex_w_ = 0;
-    int gl_tex_h_ = 0;
+    int gl_tex_w_[2] = {0, 0};
+    int gl_tex_h_[2] = {0, 0};
+    uint32_t gl_validate_ctr_ = 0;
     int gl_loc_pos_ = -1;
     int gl_loc_uv_ = -1;
     int gl_loc_idx_ = -1;
     int gl_loc_pal_ = -1;
+    char gl_status_tag_[24] = "CPU:INIT";
     char gl_info_[256]{};
 #endif
 

@@ -1,9 +1,11 @@
 #include "engine/gp2_engine.h"
+#include "platform/cpu_affinity.h"
 #include "platform/crash_logger.h"
 
 #include <SDL.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -25,6 +27,7 @@ std::atomic<bool> g_touch_brake{false};
 std::atomic<bool> g_touch_gear_up{false};
 std::atomic<bool> g_touch_gear_down{false};
 std::atomic<gp2::engine::GP2Engine*> g_engine_ptr{nullptr};
+std::atomic<int> g_recomp_cpu_core{-1};
 std::mutex g_jni_mutex;
 std::string g_jni_byoa_path;
 
@@ -150,13 +153,40 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeIsInRaceMode(JNIEnv* /*env*/, jo
     return JNI_FALSE;
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeGetPerfOverlayText(JNIEnv* env, jobject /*thiz*/) {
+    char buf[96];
+    if (auto* eng = g_engine_ptr.load()) {
+        const float fps = eng->measured_fps();
+        const uint32_t fms = eng->measured_frame_ms();
+        const char* tag = eng->video().gles_status_tag();
+        const int core = g_recomp_cpu_core.load(std::memory_order_relaxed);
+        if (core >= 0) {
+            std::snprintf(buf, sizeof(buf), "%.1f FPS | %s | C%d | %ums", fps, tag, core, fms);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1f FPS | %s | C? | %ums", fps, tag, fms);
+        }
+    } else {
+        std::snprintf(buf, sizeof(buf), "-- FPS | INIT");
+    }
+    return env->NewStringUTF(buf);
+}
+
 } // extern "C"
 #endif
 
 int main(int argc, char* argv[]) {
     gp2::platform::InstallNativeCrashHandlers();
+    // Pin main game/recompilation thread to highest-frequency big cores (e.g., 2x Cortex-A75 on Helio G88)
+    const auto aff = gp2::platform::PinCurrentThreadToBigCores();
+    if (aff.pinned_count > 0) {
+        GP2_LOG("Pinned main thread to %d big cores (mask=0x%X, max=%d kHz)",
+                aff.pinned_count, aff.core_mask, aff.max_freq_khz);
+    }
     // Crisp nearest-neighbor scaling (eliminates blurry bilinear filtering on 320x200 VGA)
     SDL_SetHint("SDL_RENDER_SCALE_QUALITY", "0");
+    // Disable VSync swap wait so mid-range GPUs/SurfaceFlinger never halve 640x480 FPS
+    SDL_SetHint("SDL_RENDER_VSYNC", "0");
 #ifdef __ANDROID__
     // Handle raw normalized SDL_FINGER* coordinates directly (immune to Android status bar & DPI)
     // Disable SDL2 synthetic mouse events from touch so touch & mouse paths never collide.
@@ -212,10 +242,11 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     if (!renderer) {
         renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     }
+    SDL_GL_SetSwapInterval(0);
     const char* renderer_name = "unknown";
     SDL_RendererInfo rinfo{};
     if (renderer && SDL_GetRendererInfo(renderer, &rinfo) == 0 && rinfo.name) {
@@ -243,6 +274,9 @@ int main(int argc, char* argv[]) {
     bool running = true;
     uint64_t frame_counter = 0;
     while (running && engine.is_running()) {
+        if ((frame_counter & 15u) == 0u) {
+            g_recomp_cpu_core.store(gp2::platform::GetCurrentCpuCore(), std::memory_order_relaxed);
+        }
         gp2::platform::CrashRuntimeState cstate{};
         cstate.video_mode = engine.video().current_mode();
         cstate.video_w = engine.video().width();

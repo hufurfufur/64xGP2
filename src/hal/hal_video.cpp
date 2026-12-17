@@ -249,19 +249,23 @@ uint8_t HALVideo::InPort(uint16_t port) {
 #ifdef __ANDROID__
 void HALVideo::DestroyGlesResources(bool delete_gl_objects) {
     if (delete_gl_objects && gl_ready_) {
-        if (gl_index_tex_) { GLuint t = gl_index_tex_; glDeleteTextures(1, &t); }
-        if (gl_pal_tex_)   { GLuint t = gl_pal_tex_;   glDeleteTextures(1, &t); }
-        if (gl_vbo_)       { GLuint b = gl_vbo_;       glDeleteBuffers(1, &b); }
-        if (gl_prog_)      { glDeleteProgram(gl_prog_); }
+        if (gl_index_tex_[0]) { GLuint t = gl_index_tex_[0]; glDeleteTextures(1, &t); }
+        if (gl_index_tex_[1]) { GLuint t = gl_index_tex_[1]; glDeleteTextures(1, &t); }
+        if (gl_pal_tex_)      { GLuint t = gl_pal_tex_;      glDeleteTextures(1, &t); }
+        if (gl_vbo_)          { GLuint b = gl_vbo_;          glDeleteBuffers(1, &b); }
+        if (gl_prog_)         { glDeleteProgram(gl_prog_); }
     }
     gl_checked_ = false;
     gl_ready_ = false;
     gl_prog_ = 0;
     gl_vbo_ = 0;
-    gl_index_tex_ = 0;
+    gl_index_tex_[0] = 0;
+    gl_index_tex_[1] = 0;
+    gl_index_slot_ = 0;
     gl_pal_tex_ = 0;
-    gl_tex_w_ = 0;
-    gl_tex_h_ = 0;
+    gl_tex_w_[0] = gl_tex_w_[1] = 0;
+    gl_tex_h_[0] = gl_tex_h_[1] = 0;
+    gl_validate_ctr_ = 0;
     gl_loc_pos_ = -1;
     gl_loc_uv_ = -1;
     gl_loc_idx_ = -1;
@@ -272,11 +276,15 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
     if (gl_checked_) return gl_ready_;
     gl_checked_ = true;
     gl_ready_ = false;
-    if (!renderer) return false;
+    if (!renderer) {
+        std::snprintf(gl_status_tag_, sizeof(gl_status_tag_), "CPU:NOREN");
+        return false;
+    }
 
     SDL_RendererInfo info{};
     if (SDL_GetRendererInfo(renderer, &info) != 0 || !info.name ||
         std::strncmp(info.name, "opengles2", 9) != 0) {
+        std::snprintf(gl_status_tag_, sizeof(gl_status_tag_), "CPU:NO_ES2");
         return false;
     }
 
@@ -299,6 +307,8 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
         "    v_uv = a_uv;\n"
         "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
         "}\n";
+    // Universal GLES 2.0/3.0 normalized GL_LUMINANCE + 256x1 RGBA palette lookup
+    // (avoids Mali-G52 GL_R8UI/isampler2D driver quirks and guarantees crisp GL_NEAREST pixels)
     static const char* kFragSrc =
         "precision mediump float;\n"
         "varying vec2 v_uv;\n"
@@ -328,6 +338,7 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
     if (!vs || !fs) {
         if (vs) glDeleteShader(vs);
         if (fs) glDeleteShader(fs);
+        std::snprintf(gl_status_tag_, sizeof(gl_status_tag_), vs ? "CPU:FS" : "CPU:VS");
         return false;
     }
 
@@ -341,6 +352,7 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
     glGetProgramiv(prog, GL_LINK_STATUS, &linked);
     if (!linked) {
         glDeleteProgram(prog);
+        std::snprintf(gl_status_tag_, sizeof(gl_status_tag_), "CPU:LINK");
         return false;
     }
 
@@ -361,16 +373,18 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
 
-    GLuint texs[2]{0, 0};
-    glGenTextures(2, texs);
-    for (int i = 0; i < 2; ++i) {
+    // Double-buffered ping-pong indexed textures (texs[0], texs[1]) + palette LUT (texs[2])
+    // Prevents Mali-G52 tile-GPU pipeline stalls on glTexSubImage2D!
+    GLuint texs[3]{0, 0, 0};
+    glGenTextures(3, texs);
+    for (int i = 0; i < 3; ++i) {
         glBindTexture(GL_TEXTURE_2D, texs[i]);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
-    glBindTexture(GL_TEXTURE_2D, texs[1]);
+    glBindTexture(GL_TEXTURE_2D, texs[2]);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, palette_rgba_.data());
 
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
@@ -379,40 +393,50 @@ bool HALVideo::TryInitGlesPaletteShader(SDL_Renderer* renderer) {
 
     gl_prog_ = prog;
     gl_vbo_ = vbo;
-    gl_index_tex_ = texs[0];
-    gl_pal_tex_ = texs[1];
-    gl_tex_w_ = 0;
-    gl_tex_h_ = 0;
+    gl_index_tex_[0] = texs[0];
+    gl_index_tex_[1] = texs[1];
+    gl_index_slot_ = 0;
+    gl_pal_tex_ = texs[2];
+    gl_tex_w_[0] = gl_tex_w_[1] = 0;
+    gl_tex_h_[0] = gl_tex_h_[1] = 0;
     gl_loc_pos_ = glGetAttribLocation(prog, "a_pos");
     gl_loc_uv_  = glGetAttribLocation(prog, "a_uv");
     gl_loc_idx_ = glGetUniformLocation(prog, "u_indexTex");
     gl_loc_pal_ = glGetUniformLocation(prog, "u_palTex");
+    const GLenum init_err = glGetError();
     if (gl_loc_pos_ < 0 || gl_loc_uv_ < 0 || gl_loc_idx_ < 0 || gl_loc_pal_ < 0 ||
-        !gl_vbo_ || !gl_index_tex_ || !gl_pal_tex_ || glGetError() != GL_NO_ERROR) {
+        !gl_vbo_ || !gl_index_tex_[0] || !gl_index_tex_[1] || !gl_pal_tex_ || init_err != GL_NO_ERROR) {
         gl_ready_ = true;
         DestroyGlesResources(true);
         gl_checked_ = true;
+        std::snprintf(gl_status_tag_, sizeof(gl_status_tag_),
+                      init_err != GL_NO_ERROR ? "CPU:GLERR" : "CPU:LOC");
         return false;
     }
     palette_dirty_ = true;
     gl_ready_ = true;
+    std::snprintf(gl_status_tag_, sizeof(gl_status_tag_), "GL");
     return true;
 }
 
 bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int dst_h) {
     if (!TryInitGlesPaletteShader(renderer)) return false;
 
-    // Flush SDL2 commands (e.g. RenderClear) before verifying/using GLES2 context
+    // Flush SDL2 commands (e.g. RenderClear) before direct GLES2 indexed palette blit
     SDL_RenderFlush(renderer);
-    if (!glIsProgram(gl_prog_) || !glIsTexture(gl_index_tex_) || !glIsTexture(gl_pal_tex_) || !glIsBuffer(gl_vbo_)) {
-        // Android EGL context silently recreated; rebuild shader resources once or fall back safely to CPU
-        DestroyGlesResources(false);
-        if (!TryInitGlesPaletteShader(renderer)) return false;
-        SDL_RenderFlush(renderer);
-        if (!glIsProgram(gl_prog_)) {
+    // Periodically validate GL program (every 64 presents) instead of every frame to avoid Mali driver stalls
+    if ((gl_validate_ctr_++ & 63u) == 0u) {
+        if (!glIsProgram(gl_prog_) || !glIsTexture(gl_index_tex_[0]) ||
+            !glIsTexture(gl_index_tex_[1]) || !glIsTexture(gl_pal_tex_) || !glIsBuffer(gl_vbo_)) {
             DestroyGlesResources(false);
-            gl_checked_ = true;
-            return false;
+            if (!TryInitGlesPaletteShader(renderer)) return false;
+            SDL_RenderFlush(renderer);
+            if (!glIsProgram(gl_prog_)) {
+                DestroyGlesResources(false);
+                gl_checked_ = true;
+                std::snprintf(gl_status_tag_, sizeof(gl_status_tag_), "CPU:CTX");
+                return false;
+            }
         }
     }
 
@@ -474,14 +498,18 @@ bool HALVideo::PresentGles(SDL_Renderer* renderer, const SDL_Rect& dst_rect, int
 
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
-    glBindTexture(GL_TEXTURE_2D, gl_index_tex_);
-    if (dirty_ || gl_tex_w_ != width_ || gl_tex_h_ != height_) {
+    if (dirty_) {
+        gl_index_slot_ ^= 1;
+    }
+    const int slot = gl_index_slot_;
+    glBindTexture(GL_TEXTURE_2D, gl_index_tex_[slot]);
+    if (dirty_ || gl_tex_w_[slot] != width_ || gl_tex_h_[slot] != height_) {
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        if (gl_tex_w_ != width_ || gl_tex_h_ != height_) {
+        if (gl_tex_w_[slot] != width_ || gl_tex_h_[slot] != height_) {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, width_, height_, 0,
                          GL_LUMINANCE, GL_UNSIGNED_BYTE, src_idx);
-            gl_tex_w_ = width_;
-            gl_tex_h_ = height_;
+            gl_tex_w_[slot] = width_;
+            gl_tex_h_[slot] = height_;
         } else {
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width_, height_,
                             GL_LUMINANCE, GL_UNSIGNED_BYTE, src_idx);

@@ -52,6 +52,7 @@ public:
     void SetKeyState(uint8_t ascii, uint8_t scancode, bool pressed);
     void SetDrivingControls(float steer, bool throttle, bool brake, bool gear_up, bool gear_down);
     bool IsInGp2RaceMode(const gp2::recomp::X86CPUState& cpu) const;
+    uint64_t rendered_frame_count() const { return rendered_frame_count_; }
     VirtualTouchState& touch_state() { return touch_; }
 
 private:
@@ -174,6 +175,7 @@ private:
     uint32_t step_tick_div_ = 0;
     uint32_t irq0_since_vga_frame_ = 0;
     uint32_t vga_frame_bytes_ = 0;
+    uint64_t rendered_frame_count_ = 0;
     bool in_race_cached_ = false;
     bool prev_in_race_ = false;
     bool left_race_for_menu_ = false;

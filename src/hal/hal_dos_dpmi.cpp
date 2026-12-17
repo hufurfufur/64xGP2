@@ -69,6 +69,7 @@ bool HALDosDpmi::Initialize(const gp2::byoa::BYOALoader& byoa, HALVideo* video, 
     step_tick_div_ = 0;
     irq0_since_vga_frame_ = 0;
     vga_frame_bytes_ = 0;
+    rendered_frame_count_ = 0;
     in_race_cached_ = false;
     prev_in_race_ = false;
     left_race_for_menu_ = false;
@@ -1579,6 +1580,7 @@ void HALDosDpmi::OnVideoMemoryWrite(uint32_t guest_addr, uint32_t size) {
         if (vga_frame_bytes_ >= 24000u) {
             vga_frame_bytes_ = 0;
             irq0_since_vga_frame_ = 0;
+            rendered_frame_count_++;
             last_vga_frame_time_ = std::chrono::steady_clock::now();
             if (auto_unpause_armed_) {
                 auto_unpause_vga_frames_++;
@@ -1590,6 +1592,7 @@ void HALDosDpmi::OnVideoMemoryWrite(uint32_t guest_addr, uint32_t size) {
         if (vga_frame_bytes_ >= 150000u) {
             vga_frame_bytes_ = 0;
             irq0_since_vga_frame_ = 0;
+            rendered_frame_count_++;
             last_vga_frame_time_ = std::chrono::steady_clock::now();
             if (auto_unpause_armed_) {
                 auto_unpause_vga_frames_++;

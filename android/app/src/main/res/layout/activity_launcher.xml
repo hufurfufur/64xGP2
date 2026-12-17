@@ -46,6 +46,17 @@
         android:textColor="#CFD8DC"
         android:textSize="13sp" />
 
+    <CheckBox
+        android:id="@+id/chkPerfHud"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:buttonTint="#4FC3F7"
+        android:checked="true"
+        android:text="@string/chk_perf_hud"
+        android:textColor="#CFD8DC"
+        android:textSize="13sp" />
+
     <LinearLayout
         android:id="@+id/crashLogBar"
         android:layout_width="match_parent"

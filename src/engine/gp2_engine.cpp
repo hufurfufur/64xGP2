@@ -29,6 +29,11 @@ bool GP2Engine::Boot(const EngineConfig& config, SDL_Renderer* renderer, std::st
 
     initialized_ = true;
     seen_menu_mode_ = false;
+    last_rendered_frames_ = 0;
+    last_present_time_ = std::chrono::steady_clock::now();
+    last_fps_sample_time_ = last_present_time_;
+    measured_fps_.store(0.0f, std::memory_order_relaxed);
+    measured_frame_ms_.store(0u, std::memory_order_relaxed);
     return true;
 }
 
@@ -53,16 +58,35 @@ bool GP2Engine::StepFrame(SDL_Renderer* renderer, int render_w, int render_h) {
     }
     hal_.OnFrameTick(runtime_.cpu());
 
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t cur_frames = hal_.rendered_frame_count();
+    const auto sample_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_fps_sample_time_).count();
+    if (sample_ms >= 500) {
+        const uint64_t df = cur_frames - last_rendered_frames_;
+        const float fps = (df > 0) ? (static_cast<float>(df) * 1000.0f / static_cast<float>(sample_ms)) : 0.0f;
+        const uint32_t fms = (df > 0) ? static_cast<uint32_t>(sample_ms / static_cast<int64_t>(df)) : 0u;
+        measured_fps_.store(fps, std::memory_order_relaxed);
+        measured_frame_ms_.store(fms, std::memory_order_relaxed);
+        runtime_.SetLastFrameMs(fms);
+        last_rendered_frames_ = cur_frames;
+        last_fps_sample_time_ = now;
+    }
+
     if (video_.mode_kind() == gp2::hal::VideoModeKind::Vesa640x480 ||
         video_.mode_kind() == gp2::hal::VideoModeKind::Vesa800x600) {
         seen_menu_mode_ = true;
     }
 
-    if (renderer) {
+    // Smart non-blocking presentation: only swap when GP2 actually produced new pixels
+    // (or 60ms keepalive for static menus), avoiding mid-frame GPU stalls during 640x480 rendering!
+    const bool keepalive_due =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_present_time_).count() >= 60;
+    if (renderer && (video_.is_dirty() || keepalive_due)) {
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderClear(renderer);
         video_.Present(renderer, render_w, render_h);
         SDL_RenderPresent(renderer);
+        last_present_time_ = now;
     }
     return !runtime_.cpu().halted;
 }
