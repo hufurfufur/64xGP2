@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cockpit_wheel_overlay.h"
+
 #include <SDL.h>
 #include <array>
 #include <atomic>
@@ -55,6 +57,15 @@ public:
         return published_seq_.load(std::memory_order_acquire) != presented_seq_;
     }
     bool PresentLatestAsync(SDL_Renderer* renderer, int dst_w, int dst_h);
+
+    // Optional experimental 2D OpenGL ES rotating cockpit steering wheel overlay (default OFF).
+    void SetCockpitWheelEnabled(bool enabled) {
+        wheel_enabled_.store(enabled, std::memory_order_release);
+    }
+    void UpdateCockpitWheelState(bool visible, float angle_deg) {
+        wheel_visible_.store(visible, std::memory_order_relaxed);
+        wheel_angle_deg_.store(angle_deg, std::memory_order_relaxed);
+    }
 
     // Drops the cached GPU texture (e.g. after SDL_RENDER_DEVICE_RESET on Android resume)
     void InvalidateTexture();
@@ -148,6 +159,10 @@ private:
     uint8_t gc_regs_[16]{};
     uint8_t crtc_index_ = 0;
     uint8_t crtc_regs_[32]{};
+    std::atomic<bool> wheel_enabled_{false};
+    std::atomic<bool> wheel_visible_{false};
+    std::atomic<float> wheel_angle_deg_{0.0f};
+    CockpitWheelOverlay cockpit_wheel_;
 
     // VGA DAC palette (256 x RGB 8-bit)
     uint8_t dac_write_idx_ = 0;

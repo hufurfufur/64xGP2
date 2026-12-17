@@ -25,6 +25,7 @@ class LauncherActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "gp2_prefs"
         private const val KEY_SHOW_PERF_HUD = "show_perf_hud"
+        private const val KEY_COCKPIT_WHEEL = "cockpit_wheel_overlay"
         private const val KEY_CAM_INCLUDE_TV = "cam_include_tv"
         private const val KEY_APP_LANG = "app_lang"
     }
@@ -34,6 +35,7 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var btnLaunchGame: Button
     private lateinit var btnLangToggle: Button
     private lateinit var chkPerfHud: CheckBox
+    private lateinit var chkCockpitWheel: CheckBox
     private lateinit var rgCamCycle: RadioGroup
     private lateinit var rbCamDriving: RadioButton
     private lateinit var rbCamAll: RadioButton
@@ -100,6 +102,7 @@ class LauncherActivity : AppCompatActivity() {
         btnLaunchGame = findViewById(R.id.btnLaunchGame)
         btnLangToggle = findViewById(R.id.btnLangToggle)
         chkPerfHud = findViewById(R.id.chkPerfHud)
+        chkCockpitWheel = findViewById(R.id.chkCockpitWheel)
         rgCamCycle = findViewById(R.id.rgCamCycle)
         rbCamDriving = findViewById(R.id.rbCamDriving)
         rbCamAll = findViewById(R.id.rbCamAll)
@@ -121,6 +124,10 @@ class LauncherActivity : AppCompatActivity() {
         chkPerfHud.isChecked = prefs.getBoolean(KEY_SHOW_PERF_HUD, true)
         chkPerfHud.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit().putBoolean(KEY_SHOW_PERF_HUD, isChecked).apply()
+        }
+        chkCockpitWheel.isChecked = prefs.getBoolean(KEY_COCKPIT_WHEEL, false)
+        chkCockpitWheel.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_COCKPIT_WHEEL, isChecked).apply()
         }
         val includeTv = prefs.getBoolean(KEY_CAM_INCLUDE_TV, false)
         if (includeTv) rbCamAll.isChecked = true else rbCamDriving.isChecked = true
@@ -154,6 +161,7 @@ class LauncherActivity : AppCompatActivity() {
             val intent = Intent(this, GP2SDLActivity::class.java).apply {
                 putExtra(GP2SDLActivity.EXTRA_BYOA_PATH, verifiedByoaPath)
                 putExtra(GP2SDLActivity.EXTRA_SHOW_PERF_HUD, chkPerfHud.isChecked)
+                putExtra(GP2SDLActivity.EXTRA_COCKPIT_WHEEL, chkCockpitWheel.isChecked)
                 putExtra(GP2SDLActivity.EXTRA_CAM_INCLUDE_TV, rbCamAll.isChecked)
             }
             startActivity(intent)

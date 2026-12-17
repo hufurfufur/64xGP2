@@ -1,5 +1,6 @@
 #include "gp2_engine.h"
 
+#include <algorithm>
 #include <chrono>
 
 namespace gp2::engine {
@@ -37,7 +38,38 @@ bool GP2Engine::Boot(const EngineConfig& config, SDL_Renderer* renderer, std::st
     in_race_atomic_.store(false, std::memory_order_release);
     measured_fps_.store(0.0f, std::memory_order_relaxed);
     measured_frame_ms_.store(0u, std::memory_order_relaxed);
+    smoothed_wheel_steer_ = 0.0f;
+    video_.SetCockpitWheelEnabled(cockpit_wheel_enabled_.load(std::memory_order_acquire));
+    video_.UpdateCockpitWheelState(false, 0.0f);
     return true;
+}
+
+void GP2Engine::UpdateCockpitWheelOverlay(bool in_race_now) {
+    if (!cockpit_wheel_enabled_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const auto& cpu = runtime_.cpu();
+    // Read-only GP2.EXE memory state (verified invariant across High Res & Low Res,
+    // straight/left/right/braking, Onboard/Chase/TV, and Pause):
+    //   0x002C6758 == 1 : active cockpit view (0 on all external/onboard/chase/TV views)
+    //   0x002C40CD == 0 : non-external camera flag (1 on all external views)
+    //   0x00363F06 != 0xFFFF : not paused
+    //   0x002C3F64 (int32) : live steering wheel input in [-16384 .. +16384]
+    const bool mem_ok = (cpu.mem != nullptr && cpu.mem_size > 0x00363F08u);
+    const bool in_cockpit = in_race_now && mem_ok &&
+                            (cpu.mem[0x002C6758u] == 1u) &&
+                            (cpu.mem[0x002C40CDu] == 0u) &&
+                            (cpu.read16(0x00363F06u) != 0xFFFFu);
+    if (!in_cockpit) {
+        smoothed_wheel_steer_ *= 0.6f;
+        video_.UpdateCockpitWheelState(false, 0.0f);
+        return;
+    }
+    const int32_t raw_i32 = static_cast<int32_t>(cpu.read32(0x002C3F64u));
+    const float target_steer = std::clamp(static_cast<float>(raw_i32) / 16384.0f, -1.0f, 1.0f);
+    smoothed_wheel_steer_ += (target_steer - smoothed_wheel_steer_) * 0.35f;
+    const float angle_deg = smoothed_wheel_steer_ * gp2::hal::CockpitWheelOverlay::kMaxAngleDeg;
+    video_.UpdateCockpitWheelState(true, angle_deg);
 }
 
 bool GP2Engine::StepRecompOnly() {
@@ -82,6 +114,7 @@ bool GP2Engine::StepRecompOnly() {
     }
     const bool in_race_now = seen_menu_mode_ && hal_.IsInGp2RaceMode(runtime_.cpu());
     in_race_atomic_.store(in_race_now, std::memory_order_release);
+    UpdateCockpitWheelOverlay(in_race_now);
 
     // Publish to the 3-slot lock-free Async Present Ring Buffer ONLY when GP2 actually completed
     // a rendered frame (in 3D race) OR on 33ms cadence in 2D menus (zero wasted mid-frame copies!).
@@ -145,6 +178,7 @@ bool GP2Engine::StepFrame(SDL_Renderer* renderer, int render_w, int render_h) {
     }
     const bool in_race_now = seen_menu_mode_ && hal_.IsInGp2RaceMode(runtime_.cpu());
     in_race_atomic_.store(in_race_now, std::memory_order_release);
+    UpdateCockpitWheelOverlay(in_race_now);
 
     const bool keepalive_due =
         std::chrono::duration_cast<std::chrono::milliseconds>(now - last_present_time_).count() >= 60;

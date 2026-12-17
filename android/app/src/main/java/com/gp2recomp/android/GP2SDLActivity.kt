@@ -25,6 +25,7 @@ class GP2SDLActivity : SDLActivity() {
     companion object {
         const val EXTRA_BYOA_PATH = "byoa_path"
         const val EXTRA_SHOW_PERF_HUD = "show_perf_hud"
+        const val EXTRA_COCKPIT_WHEEL = "cockpit_wheel_overlay"
         const val EXTRA_CAM_INCLUDE_TV = "cam_include_tv"
         private const val MIN_KEY_HOLD_MS = 115L
         // Verified GP2.EXE XT scancodes (tested live, zero F1-F6 driving-aid conflict):
@@ -120,6 +121,7 @@ class GP2SDLActivity : SDLActivity() {
     external fun nativeSendKey(ascii: Int, scancode: Int)
     external fun nativeSendCameraKey(scancode: Int)
     external fun nativeSetKeyState(ascii: Int, scancode: Int, pressed: Boolean)
+    external fun nativeSetCockpitWheelEnabled(enabled: Boolean)
     external fun nativeIsInRaceMode(): Boolean
     external fun nativeGetPerfOverlayText(): String
 
@@ -141,8 +143,13 @@ class GP2SDLActivity : SDLActivity() {
         }
         val byoaPath = intent?.getStringExtra(EXTRA_BYOA_PATH) ?: ""
         showPerfHud = intent?.getBooleanExtra(EXTRA_SHOW_PERF_HUD, true) ?: true
+        val cockpitWheelEnabled = intent?.getBooleanExtra(EXTRA_COCKPIT_WHEEL, false) ?: false
         camIncludeTv = intent?.getBooleanExtra(EXTRA_CAM_INCLUDE_TV, false) ?: false
         camCycleIdx = 0
+        try {
+            nativeSetCockpitWheelEnabled(cockpitWheelEnabled)
+        } catch (_: UnsatisfiedLinkError) {
+        }
         if (byoaPath.isNotEmpty()) {
             nativeSetByoaPath(byoaPath)
         }

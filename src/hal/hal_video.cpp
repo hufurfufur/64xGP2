@@ -259,6 +259,7 @@ uint8_t HALVideo::InPort(uint16_t port) {
 
 #ifdef __ANDROID__
 void HALVideo::DestroyGlesResources(bool delete_gl_objects) {
+    cockpit_wheel_.DestroyGlesResources(delete_gl_objects);
     if (delete_gl_objects && gl_ready_) {
         if (gl_index_tex_[0]) { GLuint t = gl_index_tex_[0]; glDeleteTextures(1, &t); }
         if (gl_index_tex_[1]) { GLuint t = gl_index_tex_[1]; glDeleteTextures(1, &t); }
@@ -522,6 +523,11 @@ bool HALVideo::PresentBufferGles(SDL_Renderer* renderer, int src_w, int src_h,
     if (!prev_en_pos) glDisableVertexAttribArray(static_cast<GLuint>(gl_loc_pos_));
     if (!prev_en_uv)  glDisableVertexAttribArray(static_cast<GLuint>(gl_loc_uv_));
 
+    if (__builtin_expect(wheel_enabled_.load(std::memory_order_relaxed) &&
+                         wheel_visible_.load(std::memory_order_relaxed), 0)) {
+        cockpit_wheel_.RenderGles(wheel_angle_deg_.load(std::memory_order_relaxed));
+    }
+
     glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
     glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
     if (had_blend) glEnable(GL_BLEND);
@@ -704,6 +710,11 @@ void HALVideo::PresentBufferCpu(SDL_Renderer* renderer, VideoModeKind /*kind*/, 
     for (; i < px_count; ++i) {
         dst[i] = pal_rgba[src_idx[i]];
     }
+    if (__builtin_expect(wheel_enabled_.load(std::memory_order_relaxed) &&
+                         wheel_visible_.load(std::memory_order_relaxed), 0)) {
+        cockpit_wheel_.RenderCpuToRgba(rgba_fb_.data(), src_w, src_h,
+                                       wheel_angle_deg_.load(std::memory_order_relaxed));
+    }
     if (SDL_UpdateTexture(texture_, nullptr, rgba_fb_.data(), src_w * 4) != 0) {
         RebuildTexture(renderer, src_w, src_h);
         if (texture_) {
@@ -829,6 +840,12 @@ void HALVideo::Present(SDL_Renderer* renderer, int dst_w, int dst_h) {
             for (; i < n; ++i) {
                 dst[i] = pal[src[i]];
             }
+        }
+
+        if (__builtin_expect(wheel_enabled_.load(std::memory_order_relaxed) &&
+                             wheel_visible_.load(std::memory_order_relaxed), 0)) {
+            cockpit_wheel_.RenderCpuToRgba(rgba_fb_.data(), width_, height_,
+                                           wheel_angle_deg_.load(std::memory_order_relaxed));
         }
 
         if (SDL_UpdateTexture(texture_, nullptr, rgba_fb_.data(), width_ * 4) != 0) {

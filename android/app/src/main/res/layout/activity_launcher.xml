@@ -104,6 +104,17 @@
         android:textColor="#CFD8DC"
         android:textSize="13sp" />
 
+    <CheckBox
+        android:id="@+id/chkCockpitWheel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:buttonTint="#4FC3F7"
+        android:checked="false"
+        android:text="@string/chk_cockpit_wheel"
+        android:textColor="#CFD8DC"
+        android:textSize="13sp" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

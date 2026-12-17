@@ -8,6 +8,7 @@
     <string name="btn_share_crash">Copy / Share Last Crash Log</string>
     <string name="btn_clear_crash">Clear</string>
     <string name="chk_perf_hud">Show top-left performance HUD (FPS | GL | Core)</string>
+    <string name="chk_cockpit_wheel">Rotating Cockpit Wheel (Experimental)</string>
     <string name="lbl_cam_cycle">Camera Cycle:</string>
     <string name="opt_cam_driving">Driving Cameras Only</string>
     <string name="opt_cam_all">All Cameras (incl. TV)</string>

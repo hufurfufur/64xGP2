@@ -44,8 +44,14 @@ public:
     const gp2::recomp::LELoadedImage& image() const { return image_; }
     const gp2::recomp::RecompRuntime& runtime() const { return runtime_; }
     void OnCameraSwitched() { runtime_.RequestMirrorCacheReset(); }
+    void SetCockpitWheelEnabled(bool enabled) {
+        cockpit_wheel_enabled_.store(enabled, std::memory_order_release);
+        video_.SetCockpitWheelEnabled(enabled);
+        if (!enabled) video_.UpdateCockpitWheelState(false, 0.0f);
+    }
 
 private:
+    void UpdateCockpitWheelOverlay(bool in_race_now);
     bool initialized_ = false;
     bool seen_menu_mode_ = false;
     uint64_t last_rendered_frames_ = 0;
@@ -54,6 +60,8 @@ private:
     std::chrono::steady_clock::time_point last_fps_sample_time_{};
     std::atomic<bool> running_atomic_{false};
     std::atomic<bool> in_race_atomic_{false};
+    std::atomic<bool> cockpit_wheel_enabled_{false};
+    float smoothed_wheel_steer_ = 0.0f;
     std::atomic<float> measured_fps_{0.0f};
     std::atomic<uint32_t> measured_frame_ms_{0};
     EngineConfig config_;

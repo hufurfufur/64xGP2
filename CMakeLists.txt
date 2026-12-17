@@ -44,6 +44,7 @@ if(ANDROID)
 
     add_library(main SHARED
         src/engine/gp2_engine.cpp
+        src/hal/cockpit_wheel_overlay.cpp
         src/hal/hal_video.cpp
         src/hal/hal_audio.cpp
         src/hal/hal_dos_dpmi.cpp
@@ -72,6 +73,7 @@ elseif(NOT GP2_BUILD_TOOLS)
     find_package(SDL2 REQUIRED)
     add_executable(gp2recomp_desktop
         src/engine/gp2_engine.cpp
+        src/hal/cockpit_wheel_overlay.cpp
         src/hal/hal_video.cpp
         src/hal/hal_audio.cpp
         src/hal/hal_dos_dpmi.cpp

@@ -29,6 +29,7 @@ std::atomic<bool> g_touch_throttle{false};
 std::atomic<bool> g_touch_brake{false};
 std::atomic<bool> g_touch_gear_up{false};
 std::atomic<bool> g_touch_gear_down{false};
+std::atomic<bool> g_cockpit_wheel_enabled{false};
 std::atomic<int> g_mouse_x{320};
 std::atomic<int> g_mouse_y{240};
 std::atomic<uint16_t> g_mouse_buttons{0};
@@ -161,6 +162,16 @@ Java_com_gp2recomp_android_GP2SDLActivity_nativeSetKeyState(JNIEnv* /*env*/, job
     }
 }
 
+JNIEXPORT void JNICALL
+Java_com_gp2recomp_android_GP2SDLActivity_nativeSetCockpitWheelEnabled(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                                       jboolean enabled) {
+    const bool en = (enabled == JNI_TRUE);
+    g_cockpit_wheel_enabled.store(en, std::memory_order_release);
+    if (auto* eng = g_engine_ptr.load()) {
+        eng->SetCockpitWheelEnabled(en);
+    }
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_gp2recomp_android_GP2SDLActivity_nativeIsInRaceMode(JNIEnv* /*env*/, jobject /*thiz*/) {
     if (auto* eng = g_engine_ptr.load()) {
@@ -289,6 +300,7 @@ int main(int argc, char* argv[]) {
         return 3;
     }
 
+    engine.SetCockpitWheelEnabled(g_cockpit_wheel_enabled.load(std::memory_order_acquire));
     g_engine_ptr.store(&engine);
     GP2_LOG("Booted BYOA image: entry=0x%08X objects=%zu fixups=%u",
             engine.image().entry_linear_eip,
